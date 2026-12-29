@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import random
 import time
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -13,8 +14,11 @@ from ai import AI
 from config import Config, load_config, load_rules
 from digest import build_digest
 from storage import Storage
+from triggers import load_triggers, match_trigger
 
 log = logging.getLogger(__name__)
+
+TRIGGER_COOLDOWN = 60.0
 
 
 class RateLimiter:
@@ -76,6 +80,7 @@ def _thread_context(storage: Storage, chat_id: int, thread_id, limit: int = 10) 
 def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bot_username: str | None) -> Router:
     router = Router()
     limiter = RateLimiter()
+    trigger_last = {}
 
     def store(message: Message):
         text = message.text or message.caption or ""
@@ -129,7 +134,7 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
         await message.answer(
             "Я собираю сообщения группы и в 18:00 МСК постю дайджест по веткам в General.\n"
             "Тегни меня или ответь на моё сообщение — отвечу, а при нарушении правил сообщества сошлюсь на них.\n"
-            "Команды: /digest — дайджест сейчас (админы), /rules — правила, /id — id чата и ветки."
+            "Команды: /digest — дайджест сейчас (админы), /rules — правила, /triggers — заготовленные фразы, /id — id чата и ветки."
         )
 
     @router.message(Command("id"))
@@ -142,6 +147,18 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
     async def cmd_rules(message: Message):
         rules = load_rules()
         await message.answer(rules[:4000] if rules else "Правила не заданы: заполни rules.md.")
+
+    @router.message(Command("triggers"))
+    async def cmd_triggers(message: Message):
+        trigs = load_triggers()
+        if not trigs:
+            await message.answer("Триггеры не заданы: заполни triggers.json.")
+            return
+        lines = [
+            f"{i + 1}. {' / '.join(t['patterns'])} — вариантов ответа: {len(t['replies'])}"
+            for i, t in enumerate(trigs)
+        ]
+        await message.answer("\n".join(lines)[:4000])
 
     @router.message(Command("digest"))
     async def cmd_digest(message: Message):
@@ -163,6 +180,14 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
     @router.message(F.chat.id == cfg.group_id, ~F.from_user.is_bot)
     async def on_group_message(message: Message):
         store(message)
+        trigs = load_triggers()
+        idx = match_trigger(trigs, message.text or message.caption or "")
+        if idx is not None:
+            now = time.monotonic()
+            if now - trigger_last.get(idx, -1e9) >= TRIGGER_COOLDOWN:
+                trigger_last[idx] = now
+                await message.answer(random.choice(trigs[idx]["replies"]))
+            return
         if _is_addressed(message, bot_id, bot_username):
             await respond(message)
 
