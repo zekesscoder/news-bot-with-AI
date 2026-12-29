@@ -18,15 +18,22 @@ class Config:
 def load_config() -> Config:
     load_dotenv()
     token = os.getenv("TG_BOT_TOKEN", "")
-    group_id = os.getenv("TG_GROUP_ID", "")
-    if not token or not group_id:
-        raise SystemExit("Заполни TG_BOT_TOKEN и TG_GROUP_ID в .env (шаблон: .env.example)")
+    if not token:
+        raise SystemExit("Заполни TG_BOT_TOKEN в .env (шаблон: .env.example)")
     return Config(
         tg_token=token,
-        group_id=int(group_id),
+        group_id=int(os.getenv("TG_GROUP_ID", "0") or "0"),
         ai_api_key=os.getenv("AI_API_KEY", ""),
         ai_base_url=os.getenv("AI_BASE_URL", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
-        ai_model=os.getenv("AI_MODEL", "qwen-plus"),
+        ai_model=os.getenv("AI_MODEL", "qwen-vl-max"),
         digest_hour=int(os.getenv("DIGEST_HOUR", "18")),
         tz_offset_hours=int(os.getenv("TZ_OFFSET_HOURS", "3")),
     )
+
+
+def load_rules(path: str = "rules.md") -> str:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return ""

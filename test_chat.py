@@ -1,0 +1,102 @@
+import os
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+
+from aiogram.types import MessageEntity, User
+
+from config import load_rules
+from main import _is_addressed, _thread_context
+from storage import Storage
+
+BOT_ID = 777
+USERNAME = "test_digest_bot"
+GROUP = -100123
+
+
+def make_message(text="привет", entities=None, reply=None, caption=None, caption_entities=None):
+    return SimpleNamespace(
+        text=text,
+        caption=caption,
+        entities=entities,
+        caption_entities=caption_entities,
+        reply_to_message=reply,
+    )
+
+
+class AddressedTest(unittest.TestCase):
+    def test_mention(self):
+        ent = MessageEntity(type="mention", offset=0, length=len(USERNAME) + 1)
+        m = make_message(text=f"@{USERNAME} привет", entities=[ent])
+        self.assertTrue(_is_addressed(m, BOT_ID, USERNAME))
+
+    def test_other_mention(self):
+        ent = MessageEntity(type="mention", offset=0, length=6)
+        m = make_message(text="@other привет", entities=[ent])
+        self.assertFalse(_is_addressed(m, BOT_ID, USERNAME))
+
+    def test_mention_in_caption(self):
+        ent = MessageEntity(type="mention", offset=0, length=len(USERNAME) + 1)
+        m = make_message(text=None, caption=f"@{USERNAME} смотри", caption_entities=[ent])
+        self.assertTrue(_is_addressed(m, BOT_ID, USERNAME))
+
+    def test_text_mention(self):
+        user = User(id=BOT_ID, is_bot=True, first_name="Bot")
+        ent = MessageEntity(type="text_mention", offset=0, length=4, user=user)
+        m = make_message(text="Бот привет", entities=[ent])
+        self.assertTrue(_is_addressed(m, BOT_ID, USERNAME))
+
+    def test_reply_to_bot(self):
+        reply = SimpleNamespace(from_user=SimpleNamespace(id=BOT_ID))
+        self.assertTrue(_is_addressed(make_message(reply=reply), BOT_ID, USERNAME))
+
+    def test_reply_to_other(self):
+        reply = SimpleNamespace(from_user=SimpleNamespace(id=1))
+        self.assertFalse(_is_addressed(make_message(reply=reply), BOT_ID, USERNAME))
+
+    def test_plain_message(self):
+        self.assertFalse(_is_addressed(make_message(), BOT_ID, USERNAME))
+
+
+class RulesTest(unittest.TestCase):
+    def test_missing_file(self):
+        self.assertEqual(load_rules("no_such_rules_file.md"), "")
+
+    def test_reads_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "rules.md")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("  нельзя спамить  \n")
+            self.assertEqual(load_rules(path), "нельзя спамить")
+
+
+class ContextTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.storage = Storage(os.path.join(self.tmp.name, "test.db"))
+
+    def tearDown(self):
+        self.storage.close()
+        self.tmp.cleanup()
+
+    def test_thread_filter_and_limit(self):
+        now = int(time.time())
+        for i in range(15):
+            self.storage.save_message(GROUP, i + 1, 5, now - 100 + i, "u", f"ветка5 msg{i}")
+        self.storage.save_message(GROUP, 100, None, now - 50, "u", "general msg")
+        context = _thread_context(self.storage, GROUP, 5, limit=10)
+        self.assertNotIn("general msg", context)
+        self.assertNotIn("msg0", context)
+        self.assertIn("msg14", context)
+        self.assertEqual(len(context.splitlines()), 10)
+
+    def test_general_normalized(self):
+        now = int(time.time())
+        self.storage.save_message(GROUP, 1, 1, now - 10, "u", "general msg")
+        context = _thread_context(self.storage, GROUP, None)
+        self.assertIn("general msg", context)
+
+
+if __name__ == "__main__":
+    unittest.main()
