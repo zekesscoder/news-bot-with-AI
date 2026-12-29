@@ -1,0 +1,23 @@
+# secrets
+.env
+.env.*
+!.env.example
+secrets/
+
+# C++ builds
+build/
+out/
+x64/
+Debug/
+Release/
+.vs/
+*.user
+CMakeUserPresets.json
+
+# Python
+__pycache__/
+.venv/
+venv/
+
+# misc
+*.log
