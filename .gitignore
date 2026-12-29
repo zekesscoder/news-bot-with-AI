@@ -19,5 +19,10 @@ __pycache__/
 .venv/
 venv/
 
+# local database
+*.db
+*.db-wal
+*.db-shm
+
 # misc
 *.log

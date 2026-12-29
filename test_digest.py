@@ -1,0 +1,130 @@
+import asyncio
+import os
+import tempfile
+import unittest
+
+from digest import MAX_IMAGES_PER_TOPIC, MAX_MESSAGE_CHARS, build_digest
+from storage import Storage
+
+GROUP = -100123
+
+
+class FakeAI:
+    def __init__(self, summary_len=0):
+        self.calls = []
+        self.summary_len = summary_len
+
+    async def summarize(self, topic_name, block, images=()):
+        self.calls.append((topic_name, block, list(images)))
+        if self.summary_len:
+            return f"{topic_name}: " + "я" * self.summary_len
+        return f"сводка: {topic_name}"
+
+
+class FakeBot:
+    payload = b"\xff\xd8fakejpeg"
+
+    def __init__(self):
+        self.downloaded = []
+
+    async def download(self, file_id, destination):
+        self.downloaded.append(file_id)
+        destination.write(self.payload)
+
+
+class DigestTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.storage = Storage(os.path.join(self.tmp.name, "test.db"))
+        self.now = 1_800_000_000
+
+    def tearDown(self):
+        self.storage.close()
+        self.tmp.cleanup()
+
+    def save(self, message_id, ts, thread_id=None, text="привет", sender="Максим", photo_file_id=None):
+        self.storage.save_message(GROUP, message_id, thread_id, ts, sender, text, photo_file_id)
+
+    def test_window_bounds_and_grouping(self):
+        self.save(1, self.now - 86401)
+        self.save(2, self.now - 86400, thread_id=5, text="нижняя граница")
+        self.save(3, self.now - 10, text="в general")
+        self.save(4, self.now, text="верхняя граница")
+        ai = FakeAI()
+        parts = asyncio.run(build_digest(self.storage, GROUP, ai, now_ts=self.now))
+        self.assertEqual([c[0] for c in ai.calls], ["General", "Ветка 5"])
+        general_block = ai.calls[0][1]
+        branch_block = ai.calls[1][1]
+        self.assertIn("в general", general_block)
+        self.assertNotIn("верхняя граница", general_block)
+        self.assertIn("нижняя граница", branch_block)
+        self.assertIn("сводка: General", "\n".join(parts))
+
+    def test_general_thread_id_one(self):
+        self.save(1, self.now - 5, thread_id=1)
+        ai = FakeAI()
+        asyncio.run(build_digest(self.storage, GROUP, ai, now_ts=self.now))
+        self.assertEqual(ai.calls[0][0], "General")
+
+    def test_topic_name_used(self):
+        self.storage.set_topic_name(GROUP, 7, "Новости")
+        self.save(1, self.now - 5, thread_id=7)
+        ai = FakeAI()
+        asyncio.run(build_digest(self.storage, GROUP, ai, now_ts=self.now))
+        self.assertEqual(ai.calls[0][0], "Новости")
+
+    def test_empty_day(self):
+        parts = asyncio.run(build_digest(self.storage, GROUP, FakeAI(), now_ts=self.now))
+        self.assertEqual(len(parts), 1)
+        self.assertIn("Сообщений не было", parts[0])
+
+    def test_edit_updates_text(self):
+        self.save(1, self.now - 5, text="старый")
+        self.save(1, self.now - 5, text="новый")
+        rows = self.storage.messages_between(GROUP, self.now - 10, self.now)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["text"], "новый")
+
+    def test_photo_only_message(self):
+        self.save(1, self.now - 60, thread_id=5, text="", sender="user123", photo_file_id="ph1")
+        ai = FakeAI()
+        bot = FakeBot()
+        asyncio.run(build_digest(self.storage, GROUP, ai, bot=bot, now_ts=self.now))
+        self.assertEqual(bot.downloaded, ["ph1"])
+        self.assertEqual(ai.calls[0][2], [FakeBot.payload])
+        self.assertIn("[фото 1]", ai.calls[0][1])
+        self.assertIn("user123", ai.calls[0][1])
+
+    def test_photo_limit(self):
+        for i in range(MAX_IMAGES_PER_TOPIC + 4):
+            self.save(i + 1, self.now - 60, thread_id=5, text="", photo_file_id=f"ph{i}")
+        ai = FakeAI()
+        asyncio.run(build_digest(self.storage, GROUP, ai, bot=FakeBot(), now_ts=self.now))
+        self.assertEqual(len(ai.calls[0][2]), MAX_IMAGES_PER_TOPIC)
+
+    def test_split_long_digest(self):
+        for i in range(30):
+            self.storage.set_topic_name(GROUP, 100 + i, f"Тема {i}")
+            self.save(i + 1, self.now - 60, thread_id=100 + i)
+        parts = asyncio.run(
+            build_digest(self.storage, GROUP, FakeAI(summary_len=2000), now_ts=self.now)
+        )
+        self.assertGreater(len(parts), 1)
+        for part in parts:
+            self.assertLessEqual(len(part), MAX_MESSAGE_CHARS)
+        joined = "\n".join(parts)
+        for i in range(30):
+            self.assertIn(f"Тема {i}", joined)
+
+    def test_ai_error_fallback(self):
+        class BrokenAI:
+            async def summarize(self, topic_name, block, images=()):
+                raise RuntimeError("нет связи")
+
+        self.save(1, self.now - 5)
+        parts = asyncio.run(build_digest(self.storage, GROUP, BrokenAI(), now_ts=self.now))
+        self.assertIn("AI недоступен", parts[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
