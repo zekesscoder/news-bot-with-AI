@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import random
 import time
@@ -75,6 +76,19 @@ def _thread_context(storage: Storage, chat_id: int, thread_id, limit: int = 10) 
     rows = storage.messages_between(chat_id, now - 86400, now + 1)
     same = [r for r in rows if r["thread_id"] == thread_id]
     return "\n".join(f"{r['sender']}: {r['text']}" for r in same[-limit:])
+
+
+def seed_topics(storage: Storage, group_id: int, path: str = "topics.json"):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return
+    if not isinstance(data, dict):
+        return
+    for thread_id, name in data.items():
+        if str(thread_id).isdigit() and isinstance(name, str) and name.strip():
+            storage.set_topic_name(group_id, int(thread_id), name)
 
 
 def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bot_username: str | None) -> Router:
@@ -226,6 +240,8 @@ async def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = load_config()
     storage = Storage()
+    if cfg.group_id:
+        seed_topics(storage, cfg.group_id)
     ai = AI(cfg.ai_api_key, cfg.ai_base_url, cfg.ai_model)
     bot = Bot(cfg.tg_token)
     me = await bot.get_me()

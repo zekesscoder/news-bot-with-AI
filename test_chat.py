@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import time
@@ -7,7 +8,7 @@ from types import SimpleNamespace
 from aiogram.types import MessageEntity, User
 
 from config import load_rules
-from main import _is_addressed, _thread_context
+from main import _is_addressed, _thread_context, seed_topics
 from storage import Storage
 
 BOT_ID = 777
@@ -96,6 +97,26 @@ class ContextTest(unittest.TestCase):
         self.storage.save_message(GROUP, 1, 1, now - 10, "u", "general msg")
         context = _thread_context(self.storage, GROUP, None)
         self.assertIn("general msg", context)
+
+
+class SeedTopicsTest(unittest.TestCase):
+    def test_seed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Storage(os.path.join(tmp, "t.db"))
+            path = os.path.join(tmp, "topics.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"2": "Технопорно", "bad": "x", "3": ""}, f)
+            seed_topics(storage, GROUP, path)
+            self.assertEqual(storage.topic_name(GROUP, 2), "Технопорно")
+            self.assertIsNone(storage.topic_name(GROUP, 3))
+            storage.close()
+
+    def test_missing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Storage(os.path.join(tmp, "t.db"))
+            seed_topics(storage, GROUP, os.path.join(tmp, "nope.json"))
+            self.assertIsNone(storage.topic_name(GROUP, 2))
+            storage.close()
 
 
 if __name__ == "__main__":
