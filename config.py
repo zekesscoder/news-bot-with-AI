@@ -24,8 +24,8 @@ def load_config() -> Config:
         tg_token=token,
         group_id=int(os.getenv("TG_GROUP_ID", "0") or "0"),
         ai_api_key=os.getenv("AI_API_KEY", ""),
-        ai_base_url=os.getenv("AI_BASE_URL", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
-        ai_model=os.getenv("AI_MODEL", "qwen-vl-max"),
+        ai_base_url=os.getenv("AI_BASE_URL", "https://openrouter.ai/api/v1"),
+        ai_model=os.getenv("AI_MODEL", "google/gemma-4-31b-it:free"),
         digest_hour=int(os.getenv("DIGEST_HOUR", "18")),
         tz_offset_hours=int(os.getenv("TZ_OFFSET_HOURS", "3")),
     )

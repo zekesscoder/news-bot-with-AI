@@ -21,16 +21,12 @@
 3. Добавь бота в группу, лучше админом с правом отправлять сообщения.
 4. Запусти бота с токеном (`TG_GROUP_ID` пока можно оставить пустым), отправь `/id` в группе → бот ответит `chat_id` (вида `-100…`) → впиши в `TG_GROUP_ID` в `.env` и перезапусти.
 
-### 2. Ключ Qwen (DashScope / Alibaba Model Studio)
-1. Зарегистрируй международный аккаунт Alibaba Cloud: https://account.alibabacloud.com (почта + телефон).
-2. Открой Model Studio: https://bailian.console.alibabacloud.com, активируй сервис (бесплатно), регион — Singapore.
-3. Раздел API Key → Create API Key → ключ в `AI_API_KEY` в `.env`.
-4. Новым аккаунтам даётся бесплатная квота токенов на модель (обычно 1 млн токенов с ограниченным сроком) — для дайджеста хватает.
-5. Значения в `.env` по умолчанию уже настроены на Qwen: `AI_BASE_URL=https://dashscope-intl.aliyuncs.com/compatible-mode/v1`, `AI_MODEL=qwen-vl-max` (понимает и текст, и фото; чисто текстовый вариант — `qwen-plus`).
+### 2. AI-ключ (OpenRouter — бесплатно, без карты)
+1. https://openrouter.ai → Sign in with Google → Keys → Create Key → ключ в `AI_API_KEY` в `.env`.
+2. В `.env` по умолчанию: `AI_BASE_URL=https://openrouter.ai/api/v1`, `AI_MODEL=google/gemma-4-31b-it:free` (текст + фото, русский знает). Альтернативы: `nvidia/nemotron-3.5-super-vl:free`, `openrouter/free`.
+3. Лимиты бесплатных моделей: ~20 запросов/мин, ~50 запросов/день — для дайджеста и умеренного чата хватает.
 
-Если регистрация из РФ упрётся в геоблок — запасной вариант Gemini:
-1. https://aistudio.google.com → Get API key (может понадобиться VPN), есть бесплатный тариф.
-2. В `.env`: `AI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/`, `AI_MODEL=gemini-2.5-flash`.
+Платные пути из РФ упираются в карту/предоплату: DashScope (Qwen) требует привязку карты, Gemini API — предоплату. Если появится возможность: DashScope → `AI_BASE_URL=https://dashscope-intl.aliyuncs.com/compatible-mode/v1`, `AI_MODEL=qwen-vl-max`; полностью бесплатный Qwen — только локально через Ollama.
 
 ### 3. Запуск
 ```bat
