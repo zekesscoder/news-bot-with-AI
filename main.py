@@ -492,19 +492,11 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
             elif branch or is_on_topic(text, ""):
                 context_branch = BRANCH_CONTEXT.get(branch, branch)
                 try:
-                    results = await asyncio.to_thread(search_fn, f"{context_branch} {text}".strip())
-                except Exception:
-                    log.exception("help search failed")
-                    results = []
-                try:
-                    answer = await ai.help_reply(text, results, context_branch or "общий чат")
+                    answer = await ai.help_reply(text, [], context_branch or "общий чат")
                 except Exception:
                     log.exception("help reply failed")
                     answer = None
                 if answer and answer != EMPTY_REPLY:
-                    if results:
-                        sources = "\n".join(f"[{i + 1}] {r['title']}\n{r['url']}" for i, r in enumerate(results[:3]))
-                        answer = f"{answer}\n\nИсточники:\n{sources}"
                     try:
                         await answer_to(message, format_help(answer), parse_mode="HTML", disable_web_page_preview=True)
                     except TelegramBadRequest:

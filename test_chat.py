@@ -279,12 +279,11 @@ class HelpFlowTest(unittest.TestCase):
             answer=answer,
         )
 
-    def test_topic_help_searches_with_branch(self):
+    def test_topic_help_recommends_without_search(self):
         asyncio.run(self.cb(self.make_message("3 имбы на воткинс глене?", 41)))
-        self.assertEqual(self.search_calls, ["Le Mans Ultimate симрейсинг 3 имбы на воткинс глене?"])
+        self.assertEqual(self.search_calls, [])
         self.assertEqual(self.help_calls[0][1], "Le Mans Ultimate симрейсинг")
-        self.assertIn("Источники", self.answers[-1])
-        self.assertIn("https://example.com", self.answers[-1])
+        self.assertEqual(self.help_calls[0][2], [])
         self.assertEqual(self.chat_calls, [])
 
     def test_calm_non_question_no_search(self):
@@ -300,17 +299,17 @@ class HelpFlowTest(unittest.TestCase):
         self.assertNotIn("Источники", self.answers[-1])
 
     def test_help_without_results_uses_knowledge(self):
-        self.search_results = []
         asyncio.run(self.cb(self.make_message("как работает рейтинг в симе?", 1)))
         self.assertEqual(len(self.help_calls), 1)
         self.assertEqual(self.help_calls[0][2], [])
+        self.assertEqual(self.search_calls, [])
         self.assertEqual(self.chat_calls, [])
         self.assertNotIn("Источники", self.answers[-1])
 
     def test_general_question_helps(self):
         asyncio.run(self.cb(self.make_message("какие имбы в lmu?", 1)))
         self.assertEqual(len(self.help_calls), 1)
-        self.assertEqual(self.search_calls, ["какие имбы в lmu?"])
+        self.assertEqual(self.search_calls, [])
 
     def test_general_banter_no_search(self):
         asyncio.run(self.cb(self.make_message("привет друг", 1)))
