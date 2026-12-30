@@ -17,7 +17,7 @@ class Config:
     ai_digest_reserve: int = 400
     ai_vision_fallback: str = "google/gemma-4-31b-it:free"
     morning_hour: int = 9
-    news_thread_id: int = 0
+    home_thread_id: int = 0
     summary_hours: str = "9,14,18"
     cache_min_importance: int = 5
 
@@ -40,7 +40,7 @@ def load_config() -> Config:
         ai_daily_cap=int(os.getenv("AI_DAILY_CAP", "1000")),
         ai_digest_reserve=int(os.getenv("AI_DIGEST_RESERVE", "400")),
         morning_hour=int(os.getenv("MORNING_HOUR", "9")),
-        news_thread_id=int(os.getenv("NEWS_THREAD_ID", "0")),
+        home_thread_id=int(os.getenv("HOME_THREAD_ID", "0")),
         summary_hours=os.getenv("SUMMARY_HOURS", "9,14,18"),
         cache_min_importance=int(os.getenv("CACHE_MIN_IMPORTANCE", "5")),
     )

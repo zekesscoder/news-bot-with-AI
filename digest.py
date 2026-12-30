@@ -12,7 +12,6 @@ MAX_SUMMARY_CHARS = 3500
 MAX_MESSAGE_CHARS = 3900
 MAX_IMAGES_PER_TOPIC = 8
 DAY_SECONDS = 86400
-PHOTO_STUB = "Там прикреплено фото, но я пока еще глупый и слепой, так что смотрите сами."
 _TME_LINK = r"https://t\.me/c/\d+(?:/\d+)*"
 
 
@@ -30,11 +29,13 @@ def _message_link(group_id, thread_id, message_id):
     return f"https://t.me/c/{internal}/{thread_id}/{message_id}"
 
 
-async def _topic_content(msgs, tz, bot, group_id):
+async def _topic_content(msgs, tz, bot, group_id, replies=None):
     lines = []
     images = []
     for m in msgs:
         marker = ""
+        if replies:
+            marker += f" [ответов: {replies.get(m['message_id'], 0)}]"
         if m["photo_file_id"]:
             if bot is not None and len(images) < MAX_IMAGES_PER_TOPIC:
                 try:
@@ -71,6 +72,16 @@ def format_help(text: str) -> str:
     return t
 
 
+def _tidy_bullets(text: str) -> str:
+    lines = []
+    for ln in text.split("\n"):
+        s = ln.strip()
+        if s in ("*", "•", "-"):
+            continue
+        lines.append(re.sub(r"^[*•]\s*", "- ", s))
+    return "\n".join(lines)
+
+
 def split_text(text: str, limit: int = MAX_MESSAGE_CHARS) -> list[str]:
     parts = []
     while len(text) > limit:
@@ -82,6 +93,23 @@ def split_text(text: str, limit: int = MAX_MESSAGE_CHARS) -> list[str]:
     if text:
         parts.append(text)
     return parts
+
+
+def _fit_one_message(header, sections, limit=MAX_MESSAGE_CHARS):
+    # умещаем дайджест в одно сообщение: срезаем последние строки самых длинных секций
+    secs = [s.split("\n") for s in sections]
+
+    def size():
+        return len(header) + sum(len("\n".join(s)) + 2 for s in secs)
+
+    while secs and size() > limit:
+        idx = max(range(len(secs)), key=lambda i: len("\n".join(secs[i])))
+        if len(secs[idx]) <= 1:
+            secs.pop(idx)
+        else:
+            secs[idx].pop()
+    body = "\n\n".join("\n".join(s) for s in secs)
+    return [f"{header}\n\n{body}" if body else header]
 
 
 CACHE_KEYWORDS = (
@@ -157,21 +185,23 @@ async def build_digest(storage, group_id, ai, bot=None, now_ts=None, tz_offset_h
     for row in rows:
         topics.setdefault(row["thread_id"], []).append(row)
 
+    replies = {}
+    for row in rows:
+        if row.get("reply_to_id"):
+            replies[row["reply_to_id"]] = replies.get(row["reply_to_id"], 0) + 1
+
     async def section(thread_id, msgs):
         if thread_id is None:
             name = storage.get_meta(f"general_name_{group_id}") or "General"
         else:
             name = storage.topic_name(group_id, thread_id) or f"Ветка {thread_id}"
-        block, images = await _topic_content(msgs, tz, bot, group_id)
+        block, images = await _topic_content(msgs, tz, bot, group_id, replies)
         if len(block) > MAX_TOPIC_CHARS:
             block = block[-MAX_TOPIC_CHARS:]
-        had_photos = any(m["photo_file_id"] for m in msgs)
         summary = None
-        vision_ok = False
         if images:
             try:
                 summary = await ai.vision_summarize(name, block, images)
-                vision_ok = summary is not None
             except Exception as exc:
                 if "per-day" in str(exc):
                     summary = "(AI недоступен: дневной лимит провайдера)"
@@ -183,11 +213,12 @@ async def build_digest(storage, group_id, ai, bot=None, now_ts=None, tz_offset_h
                     summary = "(AI недоступен: дневной лимит провайдера)"
                 else:
                     summary = f"(AI недоступен: {str(exc)[:120]})"
+        summary = (summary or "").strip()
+        if not summary or summary == "(пустой ответ модели)":
+            summary = "Тихо, без заметных событий."
         if len(summary) > MAX_SUMMARY_CHARS:
             summary = summary[:MAX_SUMMARY_CHARS] + "…"
-        if had_photos and not vision_ok:
-            summary += "\n" + PHOTO_STUB
-        return f"<b>{html.escape(name)}</b>\n{_linkify(html.escape(summary))}"
+        return f"<b>{html.escape(name)}</b>\n{_linkify(html.escape(_tidy_bullets(summary)))}"
 
     sections = await asyncio.gather(*(section(t, m) for t, m in topics.items()))
     if all("(AI недоступен" in s for s in sections):
@@ -198,13 +229,4 @@ async def build_digest(storage, group_id, ai, bot=None, now_ts=None, tz_offset_h
         return [f"<b>Дайджест за сутки</b> ({stamp})\n\n{note}"]
 
     header = f"<b>Дайджест за сутки</b> ({stamp})"
-    parts = []
-    current = header
-    for section in sections:
-        if len(current) + len(section) + 2 > MAX_MESSAGE_CHARS:
-            parts.append(current)
-            current = ""
-        current = f"{current}\n\n{section}" if current else section
-    if current:
-        parts.append(current)
-    return parts
+    return _fit_one_message(header, sections)

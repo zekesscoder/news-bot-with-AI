@@ -261,13 +261,13 @@ class MorningReportTest(unittest.TestCase):
         self.storage.close()
         self.tmp.cleanup()
 
-    def test_general_when_news_id_zero(self):
-        asyncio.run(morning_report(self.bot, make_cfg(news_thread_id=0), self.storage, FakeAI()))
+    def test_general_when_home_zero(self):
+        asyncio.run(morning_report(self.bot, make_cfg(home_thread_id=0), self.storage, FakeAI()))
         self.assertTrue(self.sent)
         self.assertTrue(all(thread is None for _, thread in self.sent))
 
-    def test_news_thread_when_set(self):
-        asyncio.run(morning_report(self.bot, make_cfg(news_thread_id=42), self.storage, FakeAI()))
+    def test_home_thread_when_set(self):
+        asyncio.run(morning_report(self.bot, make_cfg(home_thread_id=42), self.storage, FakeAI()))
         self.assertTrue(self.sent)
         self.assertTrue(all(thread == 42 for chat, thread in self.sent if chat == GROUP))
 
@@ -411,6 +411,15 @@ class SettingsTest(unittest.TestCase):
             self.assertIn("саммари нейронки", f.read())
         self.assertTrue(self.sent)
         self.assertTrue(all(thread is None for _, thread in self.sent))
+
+    def test_summary_posts_to_home_thread(self):
+        self.cfg.home_thread_id = 42
+        cb = next(h.callback for h in self.router.message.handlers if h.callback.__name__ == "cmd_summary")
+        path = os.path.join(self.tmp.name, "cache_home.txt")
+        with patch("main.CACHE_PATH", path):
+            asyncio.run(cb(self.make_message("/summary")))
+        self.assertTrue(self.sent)
+        self.assertTrue(all(thread == 42 for _, thread in self.sent))
 
     def test_non_admin_denied(self):
         class OutsiderBot:

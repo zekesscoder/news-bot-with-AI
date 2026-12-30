@@ -13,7 +13,8 @@ from aiogram.types import MessageEntity, User
 from ai import CODE_REFUSAL
 from config import Config, load_rules
 from ai import AI, EMPTY_REPLY
-from main import AIBudget, FILE_REPLIES, OFF_TOPIC_REPLY, PRIVATE_MENU_TEXT, STICKER_REPLIES, TIRED_MESSAGE, _is_addressed, _thread_context, chat_answer, decorate_reply, load_allowed_topics, looks_like_help, make_router, is_on_topic, is_social, seed_topics
+from emotes import extract_emote
+from main import AIBudget, FILE_REPLIES, PRIVATE_MENU_TEXT, STICKER_REPLIES, TIRED_MESSAGE, _is_addressed, _thread_context, chat_answer, decorate_reply, looks_like_help, looks_like_style, make_router, is_on_topic, is_social, seed_topics
 from storage import Storage
 
 BOT_ID = 777
@@ -242,17 +243,14 @@ class HelpFlowTest(unittest.TestCase):
         self.ai.help_answer = "топ-3: [1]"
         cfg = Config(
             tg_token="x", group_id=GROUP, ai_api_key="", ai_base_url="", ai_model="",
-            digest_hour=18, tz_offset_hours=3,
+            digest_hour=18, tz_offset_hours=3, home_thread_id=41,
         )
         router = make_router(
             cfg, self.storage, self.ai, SimpleNamespace(), BOT_ID, USERNAME, search_fn=self.fake_search
         )
         self.cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "on_group_message")
-        self.topics_patcher = patch("main.load_allowed_topics", return_value={41})
-        self.topics_patcher.start()
 
     def tearDown(self):
-        self.topics_patcher.stop()
         self.storage.close()
         self.tmp.cleanup()
 
@@ -276,75 +274,79 @@ class HelpFlowTest(unittest.TestCase):
             answer=answer,
         )
 
-    def test_topic_help_recommends_without_search(self):
-        asyncio.run(self.cb(self.make_message("3 имбы на воткинс глене?", 41)))
+    def test_home_help_recommends_without_search(self):
+        asyncio.run(self.cb(self.make_message("3 имбы на воткинс глене в lmu?", 41)))
         self.assertEqual(self.search_calls, [])
-        self.assertEqual(self.help_calls[0][1], "Le Mans Ultimate симрейсинг")
+        self.assertEqual(self.help_calls[0][1], "общий чат")
         self.assertEqual(self.help_calls[0][2], [])
         self.assertEqual(self.chat_calls, [])
 
-    def test_calm_non_question_no_search(self):
+    def test_home_non_question_no_search(self):
         asyncio.run(self.cb(self.make_message("ну хоть что то щас поправлю", 41)))
         self.assertEqual(self.search_calls, [])
         self.assertEqual(self.chat_calls, ["ну хоть что то щас поправлю"])
 
     def test_empty_help_falls_back_to_chat(self):
         self.ai.help_answer = EMPTY_REPLY
-        asyncio.run(self.cb(self.make_message("как работает рейтинг?", 1)))
+        asyncio.run(self.cb(self.make_message("как работает рейтинг?", 41)))
         self.assertEqual(len(self.help_calls), 1)
         self.assertEqual(self.chat_calls, ["как работает рейтинг?"])
         self.assertNotIn("Источники", self.answers[-1])
 
     def test_help_without_results_uses_knowledge(self):
-        asyncio.run(self.cb(self.make_message("как работает рейтинг в симе?", 1)))
+        asyncio.run(self.cb(self.make_message("как работает рейтинг в симе?", 41)))
         self.assertEqual(len(self.help_calls), 1)
         self.assertEqual(self.help_calls[0][2], [])
         self.assertEqual(self.search_calls, [])
         self.assertEqual(self.chat_calls, [])
         self.assertNotIn("Источники", self.answers[-1])
 
-    def test_general_question_helps(self):
-        asyncio.run(self.cb(self.make_message("какие имбы в lmu?", 1)))
+    def test_home_question_helps(self):
+        asyncio.run(self.cb(self.make_message("какие имбы в lmu?", 41)))
         self.assertEqual(len(self.help_calls), 1)
         self.assertEqual(self.search_calls, [])
 
-    def test_general_banter_no_search(self):
-        asyncio.run(self.cb(self.make_message("привет друг", 1)))
+    def test_home_banter_no_search(self):
+        asyncio.run(self.cb(self.make_message("привет друг", 41)))
         self.assertEqual(self.search_calls, [])
         self.assertEqual(self.chat_calls, ["привет друг"])
 
-    def test_off_topic_refused_in_sim_branch(self):
-        asyncio.run(self.cb(self.make_message("найди песни ивана золо", 41)))
+    def test_other_thread_silent_even_addressed(self):
+        asyncio.run(self.cb(self.make_message("как работает рейтинг в симе?", 63)))
         self.assertEqual(self.search_calls, [])
         self.assertEqual(self.help_calls, [])
-        self.assertEqual(self.answers, [OFF_TOPIC_REPLY])
+        self.assertEqual(self.chat_calls, [])
+        self.assertEqual(self.answers, [])
+        rows = self.storage.messages_between(GROUP, int(time.time()) - 60, int(time.time()) + 60)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["thread_id"], 63)
 
-    def test_general_off_topic_free_chat(self):
-        asyncio.run(self.cb(self.make_message("найди песни ивана золо", 1)))
+    def test_general_silent_now(self):
+        asyncio.run(self.cb(self.make_message("привет друг", 1)))
+        self.assertEqual(self.answers, [])
+
+    def test_home_off_topic_free_chat(self):
+        asyncio.run(self.cb(self.make_message("найди песни ивана золо", 41)))
         self.assertEqual(self.search_calls, [])
         self.assertEqual(self.chat_calls, ["найди песни ивана золо"])
-        self.assertNotIn(OFF_TOPIC_REPLY, self.answers)
 
     def test_community_answered_from_rules(self):
-        asyncio.run(self.cb(self.make_message("что это за чат, можешь объяснить?", 1)))
+        asyncio.run(self.cb(self.make_message("что это за чат, можешь объяснить?", 41)))
         self.assertEqual(self.search_calls, [])
         self.assertEqual(self.chat_calls, ["что это за чат, можешь объяснить?"])
-        self.assertNotIn(OFF_TOPIC_REPLY, self.answers)
 
     def test_on_topic(self):
-        self.assertFalse(is_on_topic("найди песни ивана золо", ""))
-        self.assertTrue(is_on_topic("как работает рейтинг в симе", ""))
-        self.assertTrue(is_on_topic("что угодно", "LMU"))
+        self.assertFalse(is_on_topic("найди песни ивана золо"))
+        self.assertTrue(is_on_topic("как работает рейтинг в симе"))
 
     def test_social_not_refused(self):
         self.assertTrue(is_social("как настроение? Может будем дружить?"))
-        asyncio.run(self.cb(self.make_message("как настроение? Может будем дружить?", 1)))
+        asyncio.run(self.cb(self.make_message("как настроение? Может будем дружить?", 41)))
         self.assertEqual(self.search_calls, [])
         self.assertEqual(self.chat_calls, ["как настроение? Может будем дружить?"])
-        self.assertNotIn(OFF_TOPIC_REPLY, self.answers)
 
 
-class CalmModeTest(unittest.TestCase):
+class HomeToneTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.storage = Storage(os.path.join(self.tmp.name, "t.db"))
@@ -361,18 +363,15 @@ class CalmModeTest(unittest.TestCase):
         self.ai = CaptureAI()
         cfg = Config(
             tg_token="x", group_id=GROUP, ai_api_key="", ai_base_url="", ai_model="",
-            digest_hour=18, tz_offset_hours=3,
+            digest_hour=18, tz_offset_hours=3, home_thread_id=2,
         )
         router = make_router(
             cfg, self.storage, self.ai, SimpleNamespace(), BOT_ID, USERNAME,
             search_fn=lambda query, max_results=5: [],
         )
         self.cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "on_group_message")
-        self.topics_patcher = patch("main.load_allowed_topics", return_value={2})
-        self.topics_patcher.start()
 
     def tearDown(self):
-        self.topics_patcher.stop()
         self.storage.close()
         self.tmp.cleanup()
 
@@ -392,13 +391,14 @@ class CalmModeTest(unittest.TestCase):
             answer=answer,
         )
 
-    def test_topic_calm(self):
+    def test_home_not_calm(self):
         asyncio.run(self.cb(self.make_message(thread_id=2)))
-        self.assertTrue(self.ai.calm)
-
-    def test_general_not_calm(self):
-        asyncio.run(self.cb(self.make_message(thread_id=1)))
         self.assertFalse(self.ai.calm)
+
+    def test_other_thread_silent(self):
+        asyncio.run(self.cb(self.make_message(thread_id=1)))
+        self.assertEqual(self.answers, [])
+        self.assertIsNone(self.ai.calm)
 
 
 class VisionFallbackTest(unittest.TestCase):
@@ -610,31 +610,7 @@ class BudgetGateTest(unittest.TestCase):
         self.assertEqual(self.answers, [TIRED_MESSAGE])
 
 
-class AllowedTopicsLoadTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.path = os.path.join(self.tmp.name, "topics.json")
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def write(self, content):
-        with open(self.path, "w", encoding="utf-8") as f:
-            f.write(content)
-
-    def test_valid_keys(self):
-        self.write(json.dumps({"2": "Технопорно", "bad": "x", "3": ""}))
-        self.assertEqual(load_allowed_topics(self.path), {2, 3})
-
-    def test_broken_json(self):
-        self.write("{не json")
-        self.assertEqual(load_allowed_topics(self.path), set())
-
-    def test_missing_file(self):
-        self.assertEqual(load_allowed_topics(self.path), set())
-
-
-class TopicGateTest(unittest.TestCase):
+class HomeGateTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.storage = Storage(os.path.join(self.tmp.name, "t.db"))
@@ -646,7 +622,7 @@ class TopicGateTest(unittest.TestCase):
 
         cfg = Config(
             tg_token="x", group_id=GROUP, ai_api_key="", ai_base_url="", ai_model="",
-            digest_hour=18, tz_offset_hours=3,
+            digest_hour=18, tz_offset_hours=3, home_thread_id=2,
         )
         router = make_router(cfg, self.storage, NoAI(), SimpleNamespace(), BOT_ID, USERNAME)
         self.group_cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "on_group_message")
@@ -660,12 +636,9 @@ class TopicGateTest(unittest.TestCase):
             ],
         )
         self.trig_patcher.start()
-        self.topics_patcher = patch("main.load_allowed_topics", return_value={2})
-        self.topics_patcher.start()
 
     def tearDown(self):
         self.trig_patcher.stop()
-        self.topics_patcher.stop()
         self.storage.close()
         self.tmp.cleanup()
 
@@ -689,17 +662,18 @@ class TopicGateTest(unittest.TestCase):
         asyncio.run(self.group_cb(self.make_message(thread_id=99)))
         self.assertEqual(self.answers, [])
 
-    def test_general_trigger_replies(self):
+    def test_general_now_silent(self):
         asyncio.run(self.group_cb(self.make_message(thread_id=1)))
-        self.assertEqual(self.answers, ["да"])
-
-    def test_topic_trigger_silent(self):
-        asyncio.run(self.group_cb(self.make_message(thread_id=2)))
+        asyncio.run(self.group_cb(self.make_message(thread_id=None)))
         self.assertEqual(self.answers, [])
 
-    def test_general_replies(self):
-        asyncio.run(self.group_cb(self.make_message(thread_id=1)))
-        asyncio.run(self.group_cb(self.make_message(text="проверка", thread_id=None)))
+    def test_home_trigger_replies(self):
+        asyncio.run(self.group_cb(self.make_message(thread_id=2)))
+        self.assertEqual(self.answers, ["да"])
+
+    def test_home_replies(self):
+        asyncio.run(self.group_cb(self.make_message(thread_id=2)))
+        asyncio.run(self.group_cb(self.make_message(text="проверка", thread_id=2)))
         self.assertEqual(self.answers, ["да", "да2"])
 
     def test_private_replies(self):
@@ -710,10 +684,134 @@ class TopicGateTest(unittest.TestCase):
         asyncio.run(self.rules_cb(self.make_message(text="/rules", thread_id=99)))
         self.assertEqual(self.answers, [])
 
-    def test_id_diagnostic_ungated(self):
+    def test_id_gated_outside_home(self):
         asyncio.run(self.id_cb(self.make_message(text="/id", thread_id=99)))
+        self.assertEqual(self.answers, [])
+        asyncio.run(self.id_cb(self.make_message(text="/id", thread_id=2)))
         self.assertEqual(len(self.answers), 1)
         self.assertIn("chat_id", self.answers[0])
+
+    def test_reads_all_threads(self):
+        asyncio.run(self.group_cb(self.make_message(thread_id=99)))
+        rows = self.storage.messages_between(GROUP, int(time.time()) - 60, int(time.time()) + 60)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["thread_id"], 99)
+
+
+class LooksLikeStyleTest(unittest.TestCase):
+    def test_style_requests(self):
+        self.assertTrue(looks_like_style("напиши дайджест в рифм"))
+        self.assertTrue(looks_like_style("давай хотя бы два четверостишья про сегодняшние сообщения"))
+        self.assertTrue(looks_like_style("ответь в рифму"))
+        self.assertTrue(looks_like_style("сделай саммари в стиле пирата"))
+        self.assertTrue(looks_like_style("напиши хайку про чат"))
+        self.assertTrue(looks_like_style("зарифмуй итоги дня"))
+
+    def test_non_style(self):
+        self.assertFalse(looks_like_style("привет друг"))
+        self.assertFalse(looks_like_style("какие имбы в lmu?"))
+        self.assertFalse(looks_like_style("что за стихи ты знаешь?"))
+        self.assertFalse(looks_like_style("найди песни ивана золо"))
+
+
+class StyleFlowTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.storage = Storage(os.path.join(self.tmp.name, "t.db"))
+        self.answers = []
+        self.style_calls = []
+        self.chat_calls = []
+
+        class AI:
+            async def style_reply(self, context, text, sender):
+                self.style_calls.append((context, text, sender))
+                if self.style_error:
+                    raise self.style_error
+                return self.style_answer
+
+            async def chat_reply(self, rules, context, text, sender, images=(), background="", calm=False):
+                self.chat_calls.append(text)
+                return "[ок] привет"
+
+        self.ai = AI()
+        self.ai.style_calls = self.style_calls
+        self.ai.chat_calls = self.chat_calls
+        self.ai.style_answer = "рифмованный дайджест"
+        self.ai.style_error = None
+        cfg = Config(
+            tg_token="x", group_id=GROUP, ai_api_key="", ai_base_url="", ai_model="",
+            digest_hour=18, tz_offset_hours=3, home_thread_id=41,
+        )
+        router = make_router(
+            cfg, self.storage, self.ai, SimpleNamespace(), BOT_ID, USERNAME,
+            search_fn=lambda query, max_results=5: [],
+        )
+        self.cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "on_group_message")
+
+    def tearDown(self):
+        self.storage.close()
+        self.tmp.cleanup()
+
+    def make_message(self, text, thread_id=41):
+        async def answer(t, **kw):
+            self.answers.append(t)
+
+        return SimpleNamespace(
+            text=text, caption=None, entities=None, caption_entities=None,
+            reply_to_message=SimpleNamespace(text="реплика бота", from_user=SimpleNamespace(id=BOT_ID, full_name="Бот")),
+            photo=None, document=None, audio=None, voice=None, video=None, video_note=None,
+            sticker=None, animation=None,
+            chat=SimpleNamespace(id=GROUP, type="supergroup"),
+            from_user=SimpleNamespace(id=1, is_bot=False, full_name="Вася", username="vasya"),
+            message_id=10, message_thread_id=thread_id,
+            date=datetime.now(timezone.utc),
+            answer=answer,
+        )
+
+    def test_rhyme_digest_uses_day_context(self):
+        now = int(time.time())
+        self.storage.save_message(GROUP, 1, 41, now - 100, "Вася", "купил руль")
+        self.storage.save_message(GROUP, 2, 63, now - 50, "Петя", "леденец просрочен")
+        asyncio.run(self.cb(self.make_message("напиши дайджест в рифм")))
+        self.assertEqual(len(self.style_calls), 1)
+        self.assertEqual(self.chat_calls, [])
+        context = self.style_calls[0][0]
+        self.assertIn("купил руль", context)
+        self.assertIn("леденец просрочен", context)
+        self.assertEqual(self.answers, ["рифмованный дайджест"])
+
+    def test_quatrains_request(self):
+        asyncio.run(self.cb(self.make_message("давай хотя бы два четверостишья про сегодняшние сообщения")))
+        self.assertEqual(len(self.style_calls), 1)
+        self.assertEqual(self.chat_calls, [])
+
+    def test_style_error_falls_back_to_chat(self):
+        self.ai.style_error = RuntimeError("сбой провайдера")
+        asyncio.run(self.cb(self.make_message("напиши дайджест в рифм")))
+        self.assertEqual(self.chat_calls, ["напиши дайджест в рифм"])
+        self.assertEqual(self.answers, ["привет"])
+
+    def test_empty_style_falls_back_to_chat(self):
+        self.ai.style_answer = EMPTY_REPLY
+        asyncio.run(self.cb(self.make_message("напиши дайджест в рифм")))
+        self.assertEqual(self.chat_calls, ["напиши дайджест в рифм"])
+
+    def test_non_style_goes_to_chat(self):
+        asyncio.run(self.cb(self.make_message("привет друг")))
+        self.assertEqual(self.style_calls, [])
+        self.assertEqual(self.chat_calls, ["привет друг"])
+
+
+class EmoteTest(unittest.TestCase):
+    def test_extract_emote_tag(self):
+        clean, name = extract_emote("[ок] привет [emo:happy]")
+        self.assertEqual(clean, "[ок] привет")
+        self.assertEqual(name, "happy")
+
+    def test_extract_emote_default(self):
+        clean, name = extract_emote("[отказ] не буду", "anyway")
+        self.assertEqual(clean, "[отказ] не буду")
+        self.assertEqual(name, "anyway")
 
 
 if __name__ == "__main__":

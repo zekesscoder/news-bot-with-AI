@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS messages (
     text       TEXT NOT NULL,
     photo_file_id TEXT,
     importance INTEGER NOT NULL DEFAULT 0,
+    reply_to_id INTEGER,
     PRIMARY KEY (chat_id, message_id)
 );
 CREATE TABLE IF NOT EXISTS meta (
@@ -42,22 +43,25 @@ class Storage:
         cols = [r["name"] for r in self.db.execute("PRAGMA table_info(messages)")]
         if "importance" not in cols:
             self.db.execute("ALTER TABLE messages ADD COLUMN importance INTEGER NOT NULL DEFAULT 0")
+        if "reply_to_id" not in cols:
+            self.db.execute("ALTER TABLE messages ADD COLUMN reply_to_id INTEGER")
 
-    def save_message(self, chat_id, message_id, thread_id, ts, sender, text, photo_file_id=None, importance=0):
+    def save_message(self, chat_id, message_id, thread_id, ts, sender, text, photo_file_id=None, importance=0, reply_to_id=None):
         # General в forum-группах приходит как thread_id=1 или без него
         if thread_id == 1:
             thread_id = None
         self.db.execute(
-            """INSERT INTO messages (chat_id, message_id, thread_id, ts, sender, text, photo_file_id, importance)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """INSERT INTO messages (chat_id, message_id, thread_id, ts, sender, text, photo_file_id, importance, reply_to_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(chat_id, message_id) DO UPDATE SET
                    thread_id = excluded.thread_id,
                    ts = excluded.ts,
                    sender = excluded.sender,
                    text = excluded.text,
                    photo_file_id = excluded.photo_file_id,
-                   importance = excluded.importance""",
-            (chat_id, message_id, thread_id, ts, sender, text, photo_file_id, importance),
+                   importance = excluded.importance,
+                   reply_to_id = excluded.reply_to_id""",
+            (chat_id, message_id, thread_id, ts, sender, text, photo_file_id, importance, reply_to_id),
         )
         self.db.commit()
 
@@ -107,7 +111,7 @@ class Storage:
 
     def messages_between(self, chat_id, start_ts, end_ts):
         rows = self.db.execute(
-            """SELECT message_id, thread_id, ts, sender, text, photo_file_id FROM messages
+            """SELECT message_id, thread_id, ts, sender, text, photo_file_id, reply_to_id FROM messages
                WHERE chat_id = ? AND ts >= ? AND ts < ?
                ORDER BY (thread_id IS NOT NULL), thread_id, ts""",
             (chat_id, start_ts, end_ts),

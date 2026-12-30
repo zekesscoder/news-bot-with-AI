@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import random
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -15,7 +16,8 @@ from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, Inli
 
 from ai import AI, CODE_REFUSAL, EMPTY_REPLY, LIMIT_MESSAGE
 from config import Config, load_config, load_rules, set_env_value
-from digest import PHOTO_STUB, _linkify, build_digest, build_pass_cache, format_help, heuristic_score, split_text
+from digest import _linkify, build_digest, build_pass_cache, format_help, heuristic_score, split_text
+from emotes import extract_emote
 from proof import search as web_search
 from storage import Storage
 from triggers import load_triggers, match_trigger
@@ -35,7 +37,7 @@ SETTINGS = [
     ("DIGEST_HOUR", "digest_hour", "Час вечернего дайджеста (МСК)", int),
     ("MORNING_HOUR", "morning_hour", "Час утреннего отчёта (МСК)", int),
     ("SUMMARY_HOURS", "summary_hours", "Часы проходов нейронки через запятую", str),
-    ("NEWS_THREAD_ID", "news_thread_id", "Ветка утреннего отчёта (0 = General)", int),
+    ("HOME_THREAD_ID", "home_thread_id", "Домашняя ветка бота (0 = General)", int),
     ("CACHE_MIN_IMPORTANCE", "cache_min_importance", "Минимальный уровень важности для саммари (0-10)", int),
 ]
 
@@ -48,7 +50,7 @@ def validate_setting(key: str, value) -> bool:
     if key == "SUMMARY_HOURS":
         parts = [p.strip() for p in str(value).split(",") if p.strip()]
         return bool(parts) and all(p.isdigit() and 0 <= int(p) <= 23 for p in parts)
-    if key in ("AI_DAILY_CAP", "AI_DIGEST_RESERVE", "NEWS_THREAD_ID"):
+    if key in ("AI_DAILY_CAP", "AI_DIGEST_RESERVE", "HOME_THREAD_ID"):
         return isinstance(value, int) and value >= 0
     return True
 
@@ -152,16 +154,24 @@ async def chat_answer(ai: AI, rules: str, context: str, text: str, sender: str, 
     return answer, vision_ok
 
 
+def home_thread(cfg: Config):
+    return cfg.home_thread_id if cfg.home_thread_id > 1 else None
+
+
 async def send_digest(bot: Bot, cfg: Config, storage: Storage, ai: AI, budget=None):
+    thread = home_thread(cfg)
     if budget is not None and not budget.digest_allowed():
-        await bot.send_message(cfg.group_id, "Дайджест пропущен: дневной бюджет AI исчерпан.")
+        await bot.send_message(cfg.group_id, "Дайджест пропущен: дневной бюджет AI исчерпан.", message_thread_id=thread)
         return
     parts = await build_digest(storage, cfg.group_id, ai, bot=bot, tz_offset_hours=cfg.tz_offset_hours)
     for part in parts:
-        await bot.send_message(cfg.group_id, part, parse_mode="HTML", disable_web_page_preview=True)
+        await bot.send_message(
+            cfg.group_id, part, parse_mode="HTML", disable_web_page_preview=True,
+            disable_notification=True, message_thread_id=None,
+        )
     await mail_parts(bot, storage, parts)
     storage.cleanup(int(time.time()) - 7 * 86400)
-    log.info("digest posted: %d part(s)", len(parts))
+    log.info("digest posted to General: %d part(s)", len(parts))
 
 
 async def mail_parts(bot: Bot, storage: Storage, parts: list[str]):
@@ -226,7 +236,7 @@ async def run_summary_pass(cfg: Config, storage: Storage, ai: AI, budget=None) -
 
 
 async def post_report(bot: Bot, cfg: Config, storage: Storage, text: str):
-    thread = cfg.news_thread_id if cfg.news_thread_id > 1 else None
+    thread = home_thread(cfg)
     parts = split_text(text)
     for part in parts:
         await bot.send_message(cfg.group_id, part, parse_mode="HTML", disable_web_page_preview=True, message_thread_id=thread)
@@ -266,6 +276,76 @@ async def report_loop(bot: Bot, cfg: Config, storage: Storage, ai: AI, budget=No
             log.exception("summary pass failed")
 
 
+REACT_MIN_GAP = 5 * 60.0
+REACT_MAX_GAP = 10 * 60.0
+REACT_WINDOW = 3 * 3600
+FACT_KEYWORDS = (
+    "куп", "заказ", "прода", "вышел", "релиз", "обновлен", "анонс", "рекорд",
+    "статистик", "цен", "руб", "доллар", "градус", "скорост", "процент",
+    "год", "праздник", "новост", "оказалось", "исследован", "учёны", "ученые",
+    "запрет", "отобрали", "закон", "правил", "км", "л.с",
+)
+
+
+def looks_like_fact(text: str) -> bool:
+    t = (text or "").strip()
+    if "?" in t or t.startswith("/"):
+        return False
+    # цифры внутри @-ника и голые ссылки — не законченный факт
+    t = re.sub(r"@\w+", " ", t)
+    t = re.sub(r"https?://\S+", " ", t)
+    t = " ".join(t.split())
+    if len(t) < 25:
+        return False
+    low = t.lower()
+    return any(ch.isdigit() for ch in t) or any(k in low for k in FACT_KEYWORDS)
+
+
+async def fact_react_pass(bot: Bot, cfg: Config, storage: Storage, ai: AI, budget=None) -> bool:
+    if budget is not None and not budget.chat_allowed():
+        return False
+    now = int(time.time())
+    rows = storage.messages_between(cfg.group_id, now - REACT_WINDOW, now + 1)
+    home = home_thread(cfg)
+    candidates = [
+        r for r in rows
+        if r["thread_id"] != home
+        and looks_like_fact(r["text"]) and not storage.get_meta(f"reacted_{cfg.group_id}_{r['message_id']}")
+    ]
+    if not candidates:
+        log.info("react pass: no fact candidates in other threads (last 3h)")
+        return False
+    row = random.choice(candidates)
+    try:
+        comment = await ai.fact_react(row["text"], row["sender"])
+    except Exception:
+        log.exception("fact react failed")
+        return False
+    if not comment:
+        log.info("react pass: empty model reply for message %s", row["message_id"])
+        return False
+    comment = decorate_reply(comment, None, row["sender"])
+    await bot.send_message(
+        cfg.group_id, comment, message_thread_id=home_thread(cfg),
+        reply_to_message_id=row["message_id"], allow_sending_without_reply=True,
+    )
+    storage.set_meta(f"reacted_{cfg.group_id}_{row['message_id']}", "1")
+    return True
+
+
+async def react_loop(bot: Bot, cfg: Config, storage: Storage, ai: AI, budget=None):
+    if cfg.group_id == 0:
+        log.warning("TG_GROUP_ID не задан — случайные реакции на факты выключены")
+        return
+    while True:
+        await asyncio.sleep(random.uniform(REACT_MIN_GAP, REACT_MAX_GAP))
+        try:
+            if await fact_react_pass(bot, cfg, storage, ai, budget):
+                log.info("fact reaction posted")
+        except Exception:
+            log.exception("fact react pass failed")
+
+
 def _is_addressed(message: Message, bot_id: int, bot_username: str | None) -> bool:
     reply = message.reply_to_message
     if reply and reply.from_user and reply.from_user.id == bot_id:
@@ -287,17 +367,6 @@ def _thread_context(storage: Storage, chat_id: int, thread_id, limit: int = 10) 
     rows = storage.messages_between(chat_id, now - 86400, now + 1)
     same = [r for r in rows if r["thread_id"] == thread_id]
     return "\n".join(f"{r['sender']}: {r['text']}" for r in same[-limit:])
-
-
-def load_allowed_topics(path: str = "topics.json") -> set[int]:
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        return set()
-    if not isinstance(data, dict):
-        return set()
-    return {int(k) for k in data if str(k).isdigit()}
 
 
 def seed_topics(storage: Storage, group_id: int, path: str = "topics.json"):
@@ -334,13 +403,6 @@ HELP_KEYWORDS = (
     "что лучше", "пришли", "найди", "погугли", "как ", "чем ", "отличается",
 )
 
-BRANCH_CONTEXT = {
-    "LMU": "Le Mans Ultimate симрейсинг",
-    "iRacing": "iRacing симрейсинг",
-    "ACC": "Assetto Corsa Competizione",
-    "Automobilista 2": "Automobilista 2 симрейсинг",
-}
-
 TOPIC_KEYWORDS = (
     "сим", "sim", "iracing", "lmu", "acc", "assetto", "automobilista", "трек", "трасс",
     "машин", "авто", "гоноч", "рейтин", "irating", "setup", "настройк", "руль", "ffb",
@@ -353,19 +415,8 @@ TOPIC_KEYWORDS = (
 
 COMMUNITY_KEYWORDS = ("чат", "групп", "сообществ", "правил", "кто ты", "что ты")
 
-OFF_TOPIC_KEYWORDS = (
-    "песн", "музык", "фильм", "кино", "погод", "картош", "анекдот", "рецепт",
-    "готовк", "стих", "гороскоп", "сериал",
-)
-
-
 def is_community(text: str) -> bool:
     return any(k in (text or "").lower() for k in COMMUNITY_KEYWORDS)
-
-OFF_TOPIC_REPLY = (
-    "Не, это не по моей части — я тут про гонки, железо, авиацию и игры. "
-    "Спроси про них, и я поищу и расскажу по делу."
-)
 
 SOCIAL_KEYWORDS = (
     "друж", "настроен", "как дела", "привет", "спасибо", "обним", "подруж",
@@ -377,9 +428,24 @@ def is_social(text: str) -> bool:
     return any(k in (text or "").lower() for k in SOCIAL_KEYWORDS)
 
 
-def is_on_topic(text: str, branch: str) -> bool:
-    if branch:
-        return True
+STYLE_KEYWORDS = (
+    "рифм", "зарифм", "стих", "четверостиш", "хоку", "хайку", "рэп",
+    "в стиле", "как поэт", "поэм", "баллад", "сонет", "частушк", "эпиграмм",
+)
+
+STYLE_VERBS = (
+    "напиши", "написать", "сочини", "сделай", "давай", "ответь", "скажи",
+    "расскажи", "перескажи", "дай", "хочу", "можешь", "можно", "оформи",
+    "преврати", "зарифм",
+)
+
+
+def looks_like_style(text: str) -> bool:
+    low = (text or "").lower()
+    return any(k in low for k in STYLE_KEYWORDS) and any(v in low for v in STYLE_VERBS)
+
+
+def is_on_topic(text: str) -> bool:
     low = (text or "").lower()
     return any(k in low for k in TOPIC_KEYWORDS)
 
@@ -423,10 +489,11 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
     def thread_allowed(message: Message) -> bool:
         if message.chat.type == "private":
             return True
-        thread_id = message.message_thread_id
-        if thread_id in (None, 1):
-            return True
-        return thread_id in load_allowed_topics()
+        # бот читает всю группу, но отвечает только в домашней ветке
+        home = cfg.home_thread_id
+        if home in (0, 1):
+            return message.message_thread_id in (None, 1)
+        return message.message_thread_id == home
 
     async def shame_media(message: Message) -> bool:
         if message.sticker or message.animation:
@@ -465,6 +532,7 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
             text=text,
             photo_file_id=file_id,
             importance=heuristic_score(text, bool(file_id)),
+            reply_to_id=getattr(message.reply_to_message, "message_id", None),
         )
 
     async def respond(message: Message, calm: bool = False):
@@ -476,11 +544,32 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
                 await answer_to(message, TIRED_MESSAGE)
             return
         text = message.text or message.caption or ""
+        if looks_like_style(text) and not (message.photo or message.document):
+            sender = message.from_user.full_name if message.from_user else "?"
+            now = int(time.time())
+            rows = storage.messages_between(cfg.group_id, now - 86400, now + 1)
+            context = "\n".join(f"{r['sender']}: {r['text']}" for r in rows[-40:])
+            reply = message.reply_to_message
+            if reply and reply.text:
+                who = reply.from_user.full_name if reply.from_user else "?"
+                context = f"{context}\n{who}: {reply.text}".strip()
+            try:
+                answer = await ai.style_reply(context, text, sender)
+            except Exception as exc:
+                if "per-day" in str(exc):
+                    answer = LIMIT_MESSAGE
+                else:
+                    log.exception("style reply failed")
+                    answer = None
+            if answer and answer != EMPTY_REPLY:
+                answer = decorate_reply(
+                    answer,
+                    message.from_user.username if message.from_user else None,
+                    message.from_user.full_name if message.from_user else None,
+                )
+                await answer_to(message, answer)
+                return
         if looks_like_help(text) and not is_social(text) and not (message.photo or message.document):
-            branch = ""
-            if message.message_thread_id not in (None, 1):
-                branch = storage.topic_name(cfg.group_id, message.message_thread_id) or f"Ветка {message.message_thread_id}"
-            low = text.lower()
             if is_community(text):
                 sender = message.from_user.full_name if message.from_user else "?"
                 now = int(time.time())
@@ -498,13 +587,9 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
                     )
                     await answer_to(message, answer)
                     return
-            elif branch and any(k in low for k in OFF_TOPIC_KEYWORDS):
-                await answer_to(message, OFF_TOPIC_REPLY)
-                return
-            elif branch or is_on_topic(text, ""):
-                context_branch = BRANCH_CONTEXT.get(branch, branch)
+            elif is_on_topic(text):
                 try:
-                    answer = await ai.help_reply(text, [], context_branch or "общий чат")
+                    answer = await ai.help_reply(text, [], "общий чат")
                 except Exception:
                     log.exception("help reply failed")
                     answer = None
@@ -544,12 +629,11 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
             pick_background(storage, message.from_user.id, message.from_user.username, background_last, time.monotonic())
             if message.from_user else ""
         )
-        answer, vision_ok = await chat_answer(
+        answer, _ = await chat_answer(
             ai, load_rules(), context, message.text or message.caption or "", sender, images,
             background=background or "", calm=calm,
         )
-        if file_id and not vision_ok:
-            answer += "\n" + PHOTO_STUB
+        answer, _ = extract_emote(answer)
         answer = decorate_reply(
             answer,
             message.from_user.username if message.from_user else None,
@@ -563,7 +647,7 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
     async def cmd_private_start(message: Message):
         user_id = message.from_user.id if message.from_user else 0
         admin = await is_group_admin(bot, cfg, user_id)
-        text = "Тут у меня меню: сводка чата и подписка на рассылку отчётов. Живое общение — в нашей группе."
+        text = "Тут у меня меню: сводка чата и подписка на рассылку отчётов. Живое общение — в домашней ветке нашей группы."
         markup = private_menu(storage, user_id, admin)
         if os.path.exists(AVATAR_PATH):
             await message.answer_photo(photo=FSInputFile(AVATAR_PATH), caption=text, reply_markup=markup)
@@ -656,15 +740,17 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
         if not thread_allowed(message):
             return
         await message.answer(
-            "Я собираю сообщения группы и в 18:00 МСК постю дайджест по веткам в General.\n"
+            "Я читаю всю группу, но живу и отвечаю только в домашней ветке; туда же в 18:00 МСК постю дайджест по веткам и саммари.\n"
             "Тегни меня или ответь на моё сообщение — отвечу, а при нарушении правил сообщества сошлюсь на них.\n"
-            "Команды: /digest — дайджест сейчас (админы), /summary — пересобрать саммари сейчас (админы), /user @nick текст — бэкграунд участника (админы), /rules — правила, /triggers — заготовленные фразы, /proof — пруф в споре, /id — id чата и ветки.\n"
+            "Могу и стилизованно: «напиши дайджест в рифм», «давай два четверостишья про сегодняшние сообщения», «ответь в стиле пирата».\n"
+            "Команды: /digest — дайджест сейчас (админы), /summary — пересобрать саммари сейчас (админы), /user @nick текст — бэкграунд участника (админы), /rules — правила, /triggers — заготовленные фразы, /proof — пруф в споре, /react — кричалка на факт сейчас (таймер не сбрасывает), /id — id чата и ветки.\n"
             "В личке — меню: сводка без AI и подписка на рассылку."
         )
 
     @router.message(Command("id"))
     async def cmd_id(message: Message):
-        # диагностика без гейта: иначе не узнать id веток новой группы при настройке
+        if not thread_allowed(message):
+            return
         await message.answer(
             f"chat_id: {message.chat.id}\nthread_id: {message.message_thread_id}"
         )
@@ -764,10 +850,17 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
         idx = match_trigger(trigs, message.text or "")
         if idx is not None:
             await message.answer(random.choice(trigs[idx]["replies"]))
-        try:
-            results = await asyncio.to_thread(search_fn, claim)
-        except Exception:
-            log.exception("proof search failed")
+        query = " ".join(claim.split())[:120]
+        results = None
+        for attempt in range(2):
+            try:
+                results = await asyncio.to_thread(search_fn, query)
+                break
+            except Exception:
+                log.exception("proof search failed (attempt %d)", attempt + 1)
+                if attempt == 0:
+                    await asyncio.sleep(2)
+        if results is None:
             await answer_to(message, "Поиск сейчас недоступен, попробуй позже.")
             return
         if not results:
@@ -781,25 +874,33 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
         sources = "\n".join(f"[{i + 1}] {r['title']}\n{r['url']}" for i, r in enumerate(results[:3]))
         await answer_to(message, f"{verdict}\n\nИсточники:\n{sources}")
 
+    @router.message(Command("react"))
+    async def cmd_react(message: Message):
+        if not thread_allowed(message):
+            return
+        if message.from_user and not limiter.allow(message.from_user.id):
+            return
+        posted = await fact_react_pass(bot, cfg, storage, ai, budget)
+        if not posted:
+            await answer_to(message, "Нет подходящего факта в чужих ветках за последние 3 часа (или чат-бюджет исчерпан).")
+
     @router.message(F.chat.id == cfg.group_id, ~F.from_user.is_bot)
     async def on_group_message(message: Message):
         store(message)
         if not thread_allowed(message):
             return
-        is_general = message.message_thread_id in (None, 1)
-        if is_general:
-            trigs = load_triggers()
-            idx = match_trigger(trigs, message.text or message.caption or "")
-            if idx is not None:
-                now = time.monotonic()
-                if now - trigger_last.get(idx, -1e9) >= TRIGGER_COOLDOWN:
-                    trigger_last[idx] = now
-                    await answer_to(message, random.choice(trigs[idx]["replies"]))
-                return
+        trigs = load_triggers()
+        idx = match_trigger(trigs, message.text or message.caption or "")
+        if idx is not None:
+            now = time.monotonic()
+            if now - trigger_last.get(idx, -1e9) >= TRIGGER_COOLDOWN:
+                trigger_last[idx] = now
+                await answer_to(message, random.choice(trigs[idx]["replies"]))
+            return
         if _is_addressed(message, bot_id, bot_username):
-            if is_general and await shame_media(message):
+            if await shame_media(message):
                 return
-            await respond(message, calm=not is_general)
+            await respond(message)
 
     @router.edited_message(F.chat.id == cfg.group_id, ~F.from_user.is_bot)
     async def on_group_edit(message: Message):
@@ -833,7 +934,11 @@ async def digest_loop(bot: Bot, cfg: Config, storage: Storage, ai: AI, budget=No
 
 
 async def main():
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        handlers=[logging.StreamHandler(), logging.FileHandler("bot.log", encoding="utf-8")],
+    )
     cfg = load_config()
     storage = Storage()
     if cfg.group_id:
@@ -848,6 +953,7 @@ async def main():
     tasks = [
         asyncio.create_task(digest_loop(bot, cfg, storage, ai, budget)),
         asyncio.create_task(report_loop(bot, cfg, storage, ai, budget)),
+        asyncio.create_task(react_loop(bot, cfg, storage, ai, budget)),
     ]
     try:
         await dp.start_polling(bot)

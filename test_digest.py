@@ -2,7 +2,9 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 import unittest
+from types import SimpleNamespace
 
 from config import Config
 from digest import MAX_IMAGES_PER_TOPIC, MAX_MESSAGE_CHARS, build_digest, format_help
@@ -108,19 +110,24 @@ class DigestTest(unittest.TestCase):
         asyncio.run(build_digest(self.storage, GROUP, ai, bot=FakeBot(), now_ts=self.now))
         self.assertEqual(len(ai.calls[0][2]), MAX_IMAGES_PER_TOPIC)
 
-    def test_split_long_digest(self):
+    def test_long_digest_fits_one_message(self):
         for i in range(30):
             self.storage.set_topic_name(GROUP, 100 + i, f"Тема {i}")
             self.save(i + 1, self.now - 60, thread_id=100 + i)
         parts = asyncio.run(
             build_digest(self.storage, GROUP, FakeAI(summary_len=2000), now_ts=self.now)
         )
-        self.assertGreater(len(parts), 1)
-        for part in parts:
-            self.assertLessEqual(len(part), MAX_MESSAGE_CHARS)
-        joined = "\n".join(parts)
-        for i in range(30):
-            self.assertIn(f"Тема {i}", joined)
+        self.assertEqual(len(parts), 1)
+        self.assertLessEqual(len(parts[0]), MAX_MESSAGE_CHARS)
+
+    def test_reply_heat_annotated(self):
+        self.storage.save_message(GROUP, 1, 2, self.now - 100, "Максим", "купил руль")
+        for i in range(2, 5):
+            self.storage.save_message(GROUP, i, 2, self.now - 100 + i, "Петя", "ответ", reply_to_id=1)
+        ai = FakeAI()
+        asyncio.run(build_digest(self.storage, GROUP, ai, now_ts=self.now))
+        block = ai.calls[0][1]
+        self.assertIn("[ответов: 3]", block)
 
     def test_ai_error_fallback(self):
         class BrokenAI:
@@ -132,7 +139,46 @@ class DigestTest(unittest.TestCase):
         self.assertIn("AI недоступен", parts[0])
 
 
-    def test_photo_vision_fail_text_fallback_and_stub(self):
+    def test_empty_model_reply_gets_calm_line(self):
+        class EmptyAI:
+            async def summarize(self, topic_name, block, images=()):
+                return "(пустой ответ модели)"
+
+        self.save(1, self.now - 5)
+        parts = asyncio.run(build_digest(self.storage, GROUP, EmptyAI(), now_ts=self.now))
+        joined = "\n".join(parts)
+        self.assertIn("Тихо, без заметных событий.", joined)
+        self.assertNotIn("(пустой ответ модели)", joined)
+
+    def test_empty_branch_with_photo_no_stub(self):
+        class EmptyAI:
+            async def summarize(self, topic_name, block, images=()):
+                return ""
+
+            async def vision_summarize(self, topic_name, block, images):
+                return None
+
+        self.save(1, self.now - 60, thread_id=2, text="", photo_file_id="ph1")
+        parts = asyncio.run(build_digest(self.storage, GROUP, EmptyAI(), bot=FakeBot(), now_ts=self.now))
+        joined = "\n".join(parts)
+        self.assertIn("Тихо, без заметных событий.", joined)
+        self.assertNotIn("слепой", joined)
+
+    def test_bullets_normalized_and_stray_markers_dropped(self):
+        class StarAI:
+            async def summarize(self, topic_name, block, images=()):
+                return "* первый пункт\n• второй\n*\n- третий"
+
+        self.save(1, self.now - 5)
+        parts = asyncio.run(build_digest(self.storage, GROUP, StarAI(), now_ts=self.now))
+        joined = "\n".join(parts)
+        self.assertIn("- первый пункт", joined)
+        self.assertIn("- второй", joined)
+        self.assertIn("- третий", joined)
+        self.assertNotIn("\n*\n", joined)
+        self.assertNotIn("•", joined)
+
+    def test_photo_vision_fail_text_fallback_no_stub(self):
         class NoVisionAI:
             async def vision_summarize(self, topic_name, block, images):
                 return None
@@ -144,7 +190,7 @@ class DigestTest(unittest.TestCase):
         parts = asyncio.run(build_digest(self.storage, GROUP, NoVisionAI(), bot=FakeBot(), now_ts=self.now))
         joined = "\n".join(parts)
         self.assertIn("сводка без фото", joined)
-        self.assertIn("Там прикреплено фото, но я пока еще глупый и слепой, так что смотрите сами.", joined)
+        self.assertNotIn("слепой", joined)
 
     def test_format_help_bold_and_links(self):
         out = format_help("**iRating** — skill. https://iracing.com/x & y")
@@ -231,6 +277,74 @@ class DigestBudgetTest(unittest.TestCase):
         asyncio.run(send_digest(Bot(), cfg, None, None, budget))
         self.assertEqual(len(sent), 1)
         self.assertIn("бюджет AI исчерпан", sent[0])
+
+
+class SendDigestThreadTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.storage = Storage(os.path.join(self.tmp.name, "test.db"))
+        self.storage.save_message(GROUP, 1, None, int(time.time()) - 10, "Вася", "привет")
+        self.sent = []
+
+        class Bot:
+            def __init__(bot_self):
+                bot_self.next_id = 100
+                bot_self.pinned = []
+                bot_self.pin_kw = []
+                bot_self.unpinned = []
+
+            async def send_message(bot_self, chat_id, text, **kw):
+                bot_self.sent.append((chat_id, kw.get("message_thread_id"), kw.get("disable_notification")))
+                bot_self.next_id += 1
+                return SimpleNamespace(message_id=bot_self.next_id)
+
+            async def pin_chat_message(bot_self, chat_id, message_id, **kw):
+                bot_self.pinned.append(message_id)
+                bot_self.pin_kw.append(kw)
+
+            async def unpin_chat_message(bot_self, chat_id, message_id, **kw):
+                bot_self.unpinned.append(message_id)
+
+        self.bot = Bot()
+        self.bot.sent = self.sent
+
+    def tearDown(self):
+        self.storage.close()
+        self.tmp.cleanup()
+
+    def make_cfg(self, **kw):
+        base = dict(
+            tg_token="x", group_id=GROUP, ai_api_key="", ai_base_url="", ai_model="",
+            digest_hour=18, tz_offset_hours=3,
+        )
+        base.update(kw)
+        return Config(**base)
+
+    def test_digest_posts_to_general_silent_no_pin(self):
+        asyncio.run(send_digest(self.bot, self.make_cfg(home_thread_id=42), self.storage, FakeAI()))
+        self.assertTrue(self.sent)
+        self.assertTrue(all(thread is None for _, thread, _ in self.sent))
+        self.assertTrue(all(silent for _, _, silent in self.sent))
+        self.assertEqual(self.bot.pinned, [])
+        self.assertEqual(self.bot.unpinned, [])
+
+    def test_digest_general_when_home_zero(self):
+        asyncio.run(send_digest(self.bot, self.make_cfg(), self.storage, FakeAI()))
+        self.assertTrue(self.sent)
+        self.assertTrue(all(thread is None for _, thread, _ in self.sent))
+
+    def test_digest_does_not_pin_even_with_old_meta(self):
+        self.storage.set_meta(f"pinned_digest_{GROUP}", "55")
+        asyncio.run(send_digest(self.bot, self.make_cfg(), self.storage, FakeAI()))
+        self.assertEqual(self.bot.pinned, [])
+        self.assertEqual(self.bot.unpinned, [])
+
+    def test_skip_note_posts_to_home_thread(self):
+        budget = AIBudget(1, 0, clock=lambda: 0)
+        budget.spend()
+        asyncio.run(send_digest(self.bot, self.make_cfg(home_thread_id=42), self.storage, FakeAI(), budget))
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0][1], 42)
 
 
 if __name__ == "__main__":
