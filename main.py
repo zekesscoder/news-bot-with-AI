@@ -1,19 +1,21 @@
 import asyncio
+import html
 import json
 import logging
+import os
 import random
 import time
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command
-from aiogram.types import Message
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from ai import AI, CODE_REFUSAL, EMPTY_REPLY, LIMIT_MESSAGE
-from config import Config, load_config, load_rules
-from digest import PHOTO_STUB, build_digest
+from config import Config, load_config, load_rules, set_env_value
+from digest import PHOTO_STUB, _linkify, build_digest, build_pass_cache, heuristic_score, split_text
 from proof import search as web_search
 from storage import Storage
 from triggers import load_triggers, match_trigger
@@ -22,6 +24,32 @@ log = logging.getLogger(__name__)
 
 TRIGGER_COOLDOWN = 60.0
 PROOF_COOLDOWN = 30.0
+CACHE_PATH = "cache_digest.txt"
+AVATAR_PATH = "avatar.png"
+PRIVATE_MENU_TEXT = "Тут только всякие менюшки - общаюсь я в нашем чате"
+
+SETTINGS = [
+    ("AI_DAILY_CAP", "ai_daily_cap", "Всего AI-запросов в день", int),
+    ("AI_DIGEST_RESERVE", "ai_digest_reserve", "Резерв запросов для дайджеста", int),
+    ("DIGEST_HOUR", "digest_hour", "Час вечернего дайджеста (МСК)", int),
+    ("MORNING_HOUR", "morning_hour", "Час утреннего отчёта (МСК)", int),
+    ("SUMMARY_HOURS", "summary_hours", "Часы проходов нейронки через запятую", str),
+    ("NEWS_THREAD_ID", "news_thread_id", "Ветка утреннего отчёта (0 = General)", int),
+    ("CACHE_MIN_IMPORTANCE", "cache_min_importance", "Минимальный уровень важности для саммари (0-10)", int),
+]
+
+
+def validate_setting(key: str, value) -> bool:
+    if key in ("DIGEST_HOUR", "MORNING_HOUR"):
+        return isinstance(value, int) and 0 <= value <= 23
+    if key == "CACHE_MIN_IMPORTANCE":
+        return isinstance(value, int) and 0 <= value <= 10
+    if key == "SUMMARY_HOURS":
+        parts = [p.strip() for p in str(value).split(",") if p.strip()]
+        return bool(parts) and all(p.isdigit() and 0 <= int(p) <= 23 for p in parts)
+    if key in ("AI_DAILY_CAP", "AI_DIGEST_RESERVE", "NEWS_THREAD_ID"):
+        return isinstance(value, int) and value >= 0
+    return True
 
 STICKER_REPLIES = [
     "Ты же понимаешь, что я слепой? Тебе смешно с этого, да? Твоя мама бы расстроилась.",
@@ -136,8 +164,99 @@ async def send_digest(bot: Bot, cfg: Config, storage: Storage, ai: AI, budget=No
     parts = await build_digest(storage, cfg.group_id, ai, bot=bot, tz_offset_hours=cfg.tz_offset_hours)
     for part in parts:
         await bot.send_message(cfg.group_id, part, parse_mode="HTML", disable_web_page_preview=True)
+    await mail_parts(bot, storage, parts)
     storage.cleanup(int(time.time()) - 7 * 86400)
     log.info("digest posted: %d part(s)", len(parts))
+
+
+async def mail_parts(bot: Bot, storage: Storage, parts: list[str]):
+    for user_id in storage.subscriber_ids():
+        try:
+            for part in parts:
+                await bot.send_message(user_id, part, parse_mode="HTML", disable_web_page_preview=True)
+        except TelegramForbiddenError:
+            storage.unsubscribe(user_id)
+            log.info("subscriber %s blocked the bot, unsubscribed", user_id)
+        except Exception:
+            log.exception("mail to %s failed", user_id)
+
+
+async def run_summary_pass(cfg: Config, storage: Storage, ai: AI, budget=None) -> str:
+    now = int(time.time())
+    tz = timezone(timedelta(hours=cfg.tz_offset_hours))
+    stamp = f"{datetime.fromtimestamp(now, tz):%d.%m %H:%M}"
+    if budget is not None and not budget.digest_allowed():
+        log.info("summary pass skipped: daily AI budget exhausted")
+        try:
+            with open(CACHE_PATH, encoding="utf-8") as f:
+                return f.read()
+        except OSError:
+            return build_pass_cache([], stamp)
+    last = int(storage.get_meta("last_pass_ts", str(now - 86400)))
+    rows = storage.messages_between(cfg.group_id, last, now + 1)
+    storage.set_meta("last_pass_ts", now)
+    if not rows:
+        return build_pass_cache([], stamp)
+    topics = {}
+    for row in rows:
+        topics.setdefault(row["thread_id"], []).append(row)
+    sections = []
+    for thread_id, msgs in topics.items():
+        name = "General" if thread_id is None else (storage.topic_name(cfg.group_id, thread_id) or f"Ветка {thread_id}")
+        # большие блоки reasoning-модель съедает размышлениями и отдаёт пустой JSON
+        block = "\n".join(f"[{m['message_id']}] {m['sender']}: {m['text'] or '[фото]'}" for m in msgs[-40:])
+        try:
+            scores, summary = await ai.score_and_summarize(name, block, cfg.cache_min_importance)
+        except Exception:
+            log.exception("score pass failed for %s", name)
+            scores = {m["message_id"]: heuristic_score(m["text"], bool(m["photo_file_id"])) for m in msgs}
+            summary = ""
+        storage.set_importance(cfg.group_id, scores)
+        if summary:
+            sections.append(f"<b>{html.escape(name)}</b>\n{_linkify(html.escape(summary))}")
+    return build_pass_cache(sections, stamp)
+
+
+async def post_report(bot: Bot, cfg: Config, storage: Storage, text: str):
+    thread = cfg.news_thread_id if cfg.news_thread_id > 1 else None
+    parts = split_text(text)
+    for part in parts:
+        await bot.send_message(cfg.group_id, part, parse_mode="HTML", disable_web_page_preview=True, message_thread_id=thread)
+    await mail_parts(bot, storage, parts)
+
+
+async def morning_report(bot: Bot, cfg: Config, storage: Storage, ai: AI, budget=None):
+    text = await run_summary_pass(cfg, storage, ai, budget)
+    await post_report(bot, cfg, storage, text)
+    log.info("morning report posted")
+
+
+async def report_loop(bot: Bot, cfg: Config, storage: Storage, ai: AI, budget=None):
+    if cfg.group_id == 0:
+        log.warning("TG_GROUP_ID не задан — проходы саммари выключены")
+        return
+    tz = timezone(timedelta(hours=cfg.tz_offset_hours))
+    while True:
+        now = datetime.now(tz)
+        hours = {cfg.morning_hour}
+        hours.update(int(p) for p in cfg.summary_hours.split(",") if p.strip().isdigit())
+        targets = []
+        for h in hours:
+            t = now.replace(hour=h % 24, minute=0, second=0, microsecond=0)
+            if t <= now:
+                t += timedelta(days=1)
+            targets.append(t)
+        target = min(targets)
+        log.info("next summary pass at %s", target.isoformat())
+        await asyncio.sleep((target - now).total_seconds())
+        try:
+            text = await run_summary_pass(cfg, storage, ai, budget)
+            with open(CACHE_PATH, "w", encoding="utf-8") as f:
+                f.write(text)
+            if target.hour == cfg.morning_hour:
+                await post_report(bot, cfg, storage, text)
+        except Exception:
+            log.exception("summary pass failed")
 
 
 def _is_addressed(message: Message, bot_id: int, bot_username: str | None) -> bool:
@@ -185,6 +304,28 @@ def seed_topics(storage: Storage, group_id: int, path: str = "topics.json"):
     for thread_id, name in data.items():
         if str(thread_id).isdigit() and isinstance(name, str) and name.strip():
             storage.set_topic_name(group_id, int(thread_id), name)
+
+
+def private_menu(storage: Storage, user_id: int, is_admin: bool = False) -> InlineKeyboardMarkup:
+    subscribed = storage.is_subscribed(user_id)
+    rows = [
+        [InlineKeyboardButton(text="Че там в чате", callback_data="cache")],
+        [InlineKeyboardButton(
+            text="Отписаться от рассылки" if subscribed else "Подписаться на рассылку",
+            callback_data="subscribe",
+        )],
+    ]
+    if is_admin:
+        rows.append([InlineKeyboardButton(text="Настройки бота", callback_data="settings")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def is_group_admin(bot: Bot, cfg: Config, user_id: int) -> bool:
+    try:
+        member = await bot.get_chat_member(cfg.group_id, user_id)
+    except TelegramBadRequest:
+        return False
+    return member.status in ("administrator", "creator")
 
 
 def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bot_username: str | None, search_fn=None, budget=None) -> Router:
@@ -239,6 +380,7 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
             sender=message.from_user.full_name if message.from_user else "?",
             text=text,
             photo_file_id=file_id,
+            importance=heuristic_score(text, bool(file_id)),
         )
 
     async def respond(message: Message):
@@ -282,6 +424,100 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
         )
         await message.answer(answer)
 
+    pending_settings = {}
+
+    @router.message(Command("start"), F.chat.type == "private")
+    async def cmd_private_start(message: Message):
+        user_id = message.from_user.id if message.from_user else 0
+        admin = await is_group_admin(bot, cfg, user_id)
+        text = "Тут у меня меню: сводка чата и подписка на рассылку отчётов. Живое общение — в нашей группе."
+        markup = private_menu(storage, user_id, admin)
+        if os.path.exists(AVATAR_PATH):
+            await message.answer_photo(photo=FSInputFile(AVATAR_PATH), caption=text, reply_markup=markup)
+        else:
+            await message.answer(text, reply_markup=markup)
+
+    @router.callback_query(F.data == "settings")
+    async def cb_settings(query: CallbackQuery):
+        user_id = query.from_user.id
+        if not await is_group_admin(bot, cfg, user_id):
+            await query.answer("Только админы группы.")
+            return
+        await query.answer()
+        buttons = [
+            [InlineKeyboardButton(text=f"{key} = {getattr(cfg, attr)}", callback_data=f"set:{key}")]
+            for key, attr, desc, parser in SETTINGS
+        ]
+        await query.message.answer(
+            "Настройки бота. Применяются живьём, без перезапуска; секреты — только в .env.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        )
+
+    @router.callback_query(F.data.startswith("set:"))
+    async def cb_set(query: CallbackQuery):
+        user_id = query.from_user.id
+        if not await is_group_admin(bot, cfg, user_id):
+            await query.answer("Только админы группы.")
+            return
+        key = query.data.split(":", 1)[1]
+        entry = next((s for s in SETTINGS if s[0] == key), None)
+        if entry is None:
+            await query.answer()
+            return
+        await query.answer()
+        pending_settings[user_id] = key
+        _, attr, desc, _parser = entry
+        await query.message.answer(f"{desc}\nСейчас: {getattr(cfg, attr)}\nПришли новое значение сообщением.")
+
+    @router.callback_query(F.data == "cache")
+    async def cb_cache(query: CallbackQuery):
+        await query.answer()
+        try:
+            with open(CACHE_PATH, encoding="utf-8") as f:
+                text = f.read()
+        except OSError:
+            text = "Сводка ещё не собрана, попробуй через пару минут."
+        for chunk in split_text(text):
+            await query.message.answer(chunk, parse_mode="HTML", disable_web_page_preview=True)
+
+    @router.callback_query(F.data == "subscribe")
+    async def cb_subscribe(query: CallbackQuery):
+        user_id = query.from_user.id
+        if storage.is_subscribed(user_id):
+            storage.unsubscribe(user_id)
+            await query.answer("Отписал от рассылки.")
+        else:
+            storage.subscribe(user_id)
+            await query.answer("Подписал на рассылку отчётов.")
+        admin = await is_group_admin(bot, cfg, user_id)
+        await query.message.edit_reply_markup(reply_markup=private_menu(storage, user_id, admin))
+
+    @router.message(F.chat.type == "private", ~F.from_user.is_bot)
+    async def on_private(message: Message):
+        user_id = message.from_user.id if message.from_user else 0
+        if user_id in pending_settings:
+            key = pending_settings.pop(user_id)
+            _key, attr, desc, parser = next(s for s in SETTINGS if s[0] == key)
+            raw = (message.text or "").strip()
+            try:
+                value = parser(raw)
+            except (ValueError, TypeError):
+                value = None
+            if value is None or not validate_setting(key, value):
+                pending_settings[user_id] = key
+                await message.answer(f"Не подошло. {desc}. Пришли ещё раз.")
+                return
+            set_env_value(key, raw)
+            setattr(cfg, attr, value)
+            if budget is not None:
+                if key == "AI_DAILY_CAP":
+                    budget.daily_cap = value
+                elif key == "AI_DIGEST_RESERVE":
+                    budget.reserve = value
+            await message.answer(f"Применил {key}={value} без перезапуска.")
+            return
+        await message.answer(PRIVATE_MENU_TEXT)
+
     @router.message(Command("start", "help"))
     async def cmd_help(message: Message):
         if not thread_allowed(message):
@@ -289,7 +525,8 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
         await message.answer(
             "Я собираю сообщения группы и в 18:00 МСК постю дайджест по веткам в General.\n"
             "Тегни меня или ответь на моё сообщение — отвечу, а при нарушении правил сообщества сошлюсь на них.\n"
-            "Команды: /digest — дайджест сейчас (админы), /rules — правила, /triggers — заготовленные фразы, /proof — пруф в споре, /id — id чата и ветки."
+            "Команды: /digest — дайджест сейчас (админы), /summary — пересобрать саммари сейчас (админы), /rules — правила, /triggers — заготовленные фразы, /proof — пруф в споре, /id — id чата и ветки.\n"
+            "В личке — меню: сводка без AI и подписка на рассылку."
         )
 
     @router.message(Command("id"))
@@ -336,6 +573,18 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
         await message.answer("Собираю дайджест за последние сутки…")
         await send_digest(bot, cfg, storage, ai, budget)
 
+    @router.message(Command("summary"))
+    async def cmd_summary(message: Message):
+        user_id = message.from_user.id if message.from_user else 0
+        if not await is_group_admin(bot, cfg, user_id):
+            await message.answer("Команда доступна только админам группы.")
+            return
+        await message.answer("Пересобираю саммари…")
+        text = await run_summary_pass(cfg, storage, ai, budget)
+        with open(CACHE_PATH, "w", encoding="utf-8") as f:
+            f.write(text)
+        await message.answer("Саммари обновлено, жми «Че там в чате».")
+
     @router.message(Command("proof"))
     async def cmd_proof(message: Message):
         if not thread_allowed(message):
@@ -380,12 +629,6 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
             verdict = "AI недоступен, вот что нашёл сам:"
         sources = "\n".join(f"[{i + 1}] {r['title']}\n{r['url']}" for i, r in enumerate(results[:3]))
         await message.answer(f"{verdict}\n\nИсточники:\n{sources}")
-
-    @router.message(F.chat.type == "private", ~F.from_user.is_bot)
-    async def on_private(message: Message):
-        if await shame_media(message):
-            return
-        await respond(message)
 
     @router.message(F.chat.id == cfg.group_id, ~F.from_user.is_bot)
     async def on_group_message(message: Message):
@@ -449,11 +692,15 @@ async def main():
     log.info("bot @%s started, group_id=%s", me.username, cfg.group_id or "не задан")
     dp = Dispatcher()
     dp.include_router(make_router(cfg, storage, ai, bot, me.id, me.username, budget=budget))
-    task = asyncio.create_task(digest_loop(bot, cfg, storage, ai, budget))
+    tasks = [
+        asyncio.create_task(digest_loop(bot, cfg, storage, ai, budget)),
+        asyncio.create_task(report_loop(bot, cfg, storage, ai, budget)),
+    ]
     try:
         await dp.start_polling(bot)
     finally:
-        task.cancel()
+        for task in tasks:
+            task.cancel()
         storage.close()
         await bot.session.close()
 

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from dotenv import load_dotenv
 
 
-@dataclass(frozen=True)
+@dataclass
 class Config:
     tg_token: str
     group_id: int
@@ -15,6 +15,10 @@ class Config:
     tz_offset_hours: int
     ai_daily_cap: int = 1000
     ai_digest_reserve: int = 400
+    morning_hour: int = 9
+    news_thread_id: int = 0
+    summary_hours: str = "9,14,18"
+    cache_min_importance: int = 8
 
 
 def load_config() -> Config:
@@ -32,7 +36,28 @@ def load_config() -> Config:
         tz_offset_hours=int(os.getenv("TZ_OFFSET_HOURS", "3")),
         ai_daily_cap=int(os.getenv("AI_DAILY_CAP", "1000")),
         ai_digest_reserve=int(os.getenv("AI_DIGEST_RESERVE", "400")),
+        morning_hour=int(os.getenv("MORNING_HOUR", "9")),
+        news_thread_id=int(os.getenv("NEWS_THREAD_ID", "0")),
+        summary_hours=os.getenv("SUMMARY_HOURS", "9,14,18"),
+        cache_min_importance=int(os.getenv("CACHE_MIN_IMPORTANCE", "8")),
     )
+
+
+def set_env_value(key: str, value: str, path: str = ".env"):
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        lines = []
+    prefix = key + "="
+    for i, line in enumerate(lines):
+        if line.startswith(prefix):
+            lines[i] = f"{key}={value}"
+            break
+    else:
+        lines.append(f"{key}={value}")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
 
 
 def load_rules(path: str = "rules.md") -> str:

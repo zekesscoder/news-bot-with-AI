@@ -12,7 +12,7 @@ from aiogram.types import MessageEntity, User
 
 from ai import CODE_REFUSAL
 from config import Config, load_rules
-from main import AIBudget, FILE_REPLIES, STICKER_REPLIES, TIRED_MESSAGE, _is_addressed, _thread_context, chat_answer, decorate_reply, load_allowed_topics, make_router, seed_topics
+from main import AIBudget, FILE_REPLIES, PRIVATE_MENU_TEXT, STICKER_REPLIES, TIRED_MESSAGE, _is_addressed, _thread_context, chat_answer, decorate_reply, load_allowed_topics, make_router, seed_topics
 from storage import Storage
 
 BOT_ID = 777
@@ -247,10 +247,9 @@ class MediaShameTest(unittest.TestCase):
         asyncio.run(self.group_cb(self.make_sticker_message()))
         self.assertEqual(len(self.answers), 1)
 
-    def test_private_sticker_shames(self):
+    def test_private_sticker_gets_menu(self):
         asyncio.run(self.private_cb(self.make_sticker_message(chat_id=42)))
-        self.assertEqual(len(self.answers), 1)
-        self.assertIn(self.answers[0], STICKER_REPLIES)
+        self.assertEqual(self.answers, [PRIVATE_MENU_TEXT])
 
     def make_file_message(self, mime="text/plain"):
         async def answer(text):
@@ -281,10 +280,9 @@ class MediaShameTest(unittest.TestCase):
         self.assertEqual(len(self.answers), 1)
         self.assertIn(self.answers[0], FILE_REPLIES)
 
-    def test_private_file_shames(self):
+    def test_private_file_gets_menu(self):
         asyncio.run(self.private_cb(self.make_file_message()))
-        self.assertEqual(len(self.answers), 1)
-        self.assertIn(self.answers[0], FILE_REPLIES)
+        self.assertEqual(self.answers, [PRIVATE_MENU_TEXT])
 
     def test_image_document_not_shamed(self):
         asyncio.run(self.group_cb(self.make_file_message(mime="image/png")))
@@ -315,6 +313,9 @@ class BudgetGateTest(unittest.TestCase):
             async def chat_reply(self, *a, **k):
                 raise AssertionError("AI не должен вызываться при исчерпанном бюджете")
 
+            async def summarize(self, *a, **k):
+                raise AssertionError("AI не должен вызываться при исчерпанном бюджете")
+
         self.budget = AIBudget(2, 1, clock=lambda: 0)
         self.budget.spend()
         cfg = Config(
@@ -322,22 +323,23 @@ class BudgetGateTest(unittest.TestCase):
             digest_hour=18, tz_offset_hours=3,
         )
         router = make_router(cfg, self.storage, NoAI(), SimpleNamespace(), BOT_ID, USERNAME, budget=self.budget)
-        self.cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "on_private")
+        self.cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "on_group_message")
 
     def tearDown(self):
         self.storage.close()
         self.tmp.cleanup()
 
     def make_message(self, user_id=1):
-        async def answer(t):
+        async def answer(t, **kw):
             self.answers.append(t)
 
         return SimpleNamespace(
             text="привет", caption=None, entities=None, caption_entities=None,
-            reply_to_message=None, photo=None, document=None,
+            reply_to_message=SimpleNamespace(text="реплика бота", from_user=SimpleNamespace(id=BOT_ID)),
+            photo=None, document=None,
             audio=None, voice=None, video=None, video_note=None,
             sticker=None, animation=None,
-            chat=SimpleNamespace(id=42, type="private"),
+            chat=SimpleNamespace(id=GROUP, type="supergroup"),
             from_user=SimpleNamespace(id=user_id, is_bot=False, full_name="Вася", username="vasya"),
             message_id=1, message_thread_id=None,
             date=datetime.now(timezone.utc),

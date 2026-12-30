@@ -1,0 +1,414 @@
+import asyncio
+import os
+import re
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+
+from ai import parse_score_reply
+from config import Config
+from config import set_env_value as real_set_env_value
+from digest import build_cache, split_text
+from main import AIBudget, PRIVATE_MENU_TEXT, mail_parts, make_router, morning_report, run_summary_pass
+from storage import Storage
+
+GROUP = -100123
+BOT_ID = 777
+USERNAME = "test_menu_bot"
+
+
+class FakeAI:
+    async def summarize(self, *a, **k):
+        return "тестовое саммари"
+
+    async def score_and_summarize(self, name, block, threshold):
+        return {1: 9}, "тестовое саммари"
+
+
+def make_cfg(**kw):
+    base = dict(
+        tg_token="x", group_id=GROUP, ai_api_key="", ai_base_url="", ai_model="",
+        digest_hour=18, tz_offset_hours=3,
+    )
+    base.update(kw)
+    return Config(**base)
+
+
+class SubscriptionsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.storage = Storage(os.path.join(self.tmp.name, "t.db"))
+
+    def tearDown(self):
+        self.storage.close()
+        self.tmp.cleanup()
+
+    def test_toggle_and_list(self):
+        self.assertFalse(self.storage.is_subscribed(1))
+        self.storage.subscribe(2)
+        self.storage.subscribe(1)
+        self.storage.subscribe(1)
+        self.assertTrue(self.storage.is_subscribed(1))
+        self.assertEqual(self.storage.subscriber_ids(), [1, 2])
+        self.storage.unsubscribe(1)
+        self.assertFalse(self.storage.is_subscribed(1))
+        self.assertEqual(self.storage.subscriber_ids(), [2])
+
+
+class BuildCacheTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.storage = Storage(os.path.join(self.tmp.name, "t.db"))
+
+    def tearDown(self):
+        self.storage.close()
+        self.tmp.cleanup()
+
+    def test_counts_authors_hidden_links(self):
+        now = int(time.time())
+        self.storage.save_message(GROUP, 1, None, now - 100, "Вася", "привет")
+        self.storage.save_message(GROUP, 2, None, now - 50, "Вася", "как дела")
+        self.storage.save_message(GROUP, 3, 7, now - 10, "Петя", "гонка")
+        self.storage.set_topic_name(GROUP, 7, "гонка5")
+        text = build_cache(self.storage, GROUP)
+        self.assertIn("без AI", text)
+        self.assertIn("General</b>: 2 сообщений, важных 0", text)
+        self.assertIn("Вася (2)", text)
+        self.assertIn('<a href="https://t.me/c/', text)
+        self.assertNotIn("привет", text)
+        self.assertIn("гонка</a>", text)
+
+    def test_importance_selection(self):
+        now = int(time.time())
+        self.storage.save_message(GROUP, 1, None, now - 500, "Вася", "ахаха")
+        self.storage.save_message(GROUP, 2, None, now - 400, "Вася", "какую базу потянет moza?")
+        self.storage.save_message(GROUP, 3, None, now - 300, "Петя", "купил руль")
+        self.storage.save_message(GROUP, 4, None, now - 200, "Петя", "", photo_file_id="ph")
+        text = build_cache(self.storage, GROUP)
+        self.assertNotIn("ахаха", text)
+        self.assertIn("какую базу потянет moza?", text)
+        self.assertIn("купил руль", text)
+        self.assertIn("[фото]", text)
+
+    def test_multiline_anchor_survives_split(self):
+        now = int(time.time())
+        self.storage.save_message(GROUP, 1, None, now - 100, "Вася", "строка раз\n\nстрока два?")
+        text = build_cache(self.storage, GROUP)
+        anchors = re.findall(r'<a href="[^"]+">(.*?)</a>', text, re.S)
+        self.assertTrue(anchors)
+        self.assertTrue(all("\n" not in a for a in anchors))
+        for chunk in split_text(text):
+            self.assertEqual(chunk.count("<a "), chunk.count("</a>"))
+            self.assertEqual(chunk.count("<b>"), chunk.count("</b>"))
+
+    def test_cap_three_important_per_thread(self):
+        now = int(time.time())
+        self.storage.save_message(GROUP, 1, None, now - 500, "Вася", "какую базу потянет moza?")
+        self.storage.save_message(GROUP, 2, None, now - 400, "Петя", "купил руль")
+        self.storage.save_message(GROUP, 3, None, now - 300, "Петя", "", photo_file_id="ph")
+        self.storage.save_message(GROUP, 4, None, now - 200, "Катя", "длинный пост " + "я" * 130)
+        text = build_cache(self.storage, GROUP)
+        self.assertNotIn("какую базу потянет moza?", text)
+        self.assertIn("длинный пост", text)
+
+    def test_empty(self):
+        text = build_cache(self.storage, GROUP)
+        self.assertIn("сообщений не было", text)
+
+
+class MenuHandlersTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.storage = Storage(os.path.join(self.tmp.name, "t.db"))
+        self.answers = []
+        self.markups = []
+
+        class Bot:
+            async def get_chat_member(self, chat_id, user_id):
+                raise TelegramBadRequest(None, "not in group")
+
+        router = make_router(make_cfg(), self.storage, FakeAI(), Bot(), BOT_ID, USERNAME)
+        self.private_cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "on_private")
+        self.start_cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "cmd_private_start")
+        self.cache_cb = next(h.callback for h in router.callback_query.handlers if h.callback.__name__ == "cb_cache")
+        self.sub_cb = next(h.callback for h in router.callback_query.handlers if h.callback.__name__ == "cb_subscribe")
+
+    def tearDown(self):
+        self.storage.close()
+        self.tmp.cleanup()
+
+    def make_message(self):
+        async def answer(t, **kw):
+            self.answers.append(t)
+            if "reply_markup" in kw:
+                self.markups.append(kw["reply_markup"])
+
+        async def answer_photo(photo=None, caption=None, **kw):
+            self.answers.append(caption)
+            if "reply_markup" in kw:
+                self.markups.append(kw["reply_markup"])
+
+        return SimpleNamespace(
+            text="привет", chat=SimpleNamespace(id=42, type="private"),
+            from_user=SimpleNamespace(id=1, is_bot=False, full_name="Вася", username="vasya"),
+            answer=answer, answer_photo=answer_photo,
+        )
+
+    def make_query(self):
+        async def answer(t, **kw):
+            self.answers.append(t)
+
+        async def edit_reply_markup(**kw):
+            self.markups.append(kw.get("reply_markup"))
+
+        async def qanswer(*a, **kw):
+            pass
+
+        return SimpleNamespace(
+            from_user=SimpleNamespace(id=1),
+            answer=qanswer,
+            message=SimpleNamespace(answer=answer, edit_reply_markup=edit_reply_markup),
+        )
+
+    def test_private_text_canned(self):
+        asyncio.run(self.private_cb(self.make_message()))
+        self.assertEqual(self.answers, [PRIVATE_MENU_TEXT])
+
+    def test_private_start_menu(self):
+        asyncio.run(self.start_cb(self.make_message()))
+        self.assertEqual(len(self.answers), 1)
+        self.assertEqual(len(self.markups), 1)
+
+    def test_private_start_without_avatar_falls_back_to_text(self):
+        with patch("main.AVATAR_PATH", os.path.join(self.tmp.name, "nope.png")):
+            asyncio.run(self.start_cb(self.make_message()))
+        self.assertEqual(len(self.answers), 1)
+        self.assertEqual(len(self.markups), 1)
+
+    def test_cache_button_sends_file(self):
+        path = os.path.join(self.tmp.name, "cache.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("сводка тест")
+        with patch("main.CACHE_PATH", path):
+            asyncio.run(self.cache_cb(self.make_query()))
+        self.assertEqual(self.answers, ["сводка тест"])
+
+    def test_cache_missing_file(self):
+        with patch("main.CACHE_PATH", os.path.join(self.tmp.name, "nope.txt")):
+            asyncio.run(self.cache_cb(self.make_query()))
+        self.assertIn("Сводка ещё не собрана", self.answers[0])
+
+    def test_subscribe_toggle(self):
+        asyncio.run(self.sub_cb(self.make_query()))
+        self.assertTrue(self.storage.is_subscribed(1))
+        asyncio.run(self.sub_cb(self.make_query()))
+        self.assertFalse(self.storage.is_subscribed(1))
+        self.assertEqual(len(self.markups), 2)
+
+
+class MailPartsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.storage = Storage(os.path.join(self.tmp.name, "t.db"))
+        self.sent = []
+
+        class Bot:
+            async def send_message(bot_self, chat_id, text, **kw):
+                if chat_id == 2:
+                    raise TelegramForbiddenError(None, "bot was blocked by the user")
+                bot_self.sent.append((chat_id, text))
+
+        self.bot = Bot()
+        self.bot.sent = self.sent
+
+    def tearDown(self):
+        self.storage.close()
+        self.tmp.cleanup()
+
+    def test_mail_and_auto_unsubscribe_blocked(self):
+        self.storage.subscribe(1)
+        self.storage.subscribe(2)
+        asyncio.run(mail_parts(self.bot, self.storage, ["часть 1", "часть 2"]))
+        self.assertEqual(self.sent, [(1, "часть 1"), (1, "часть 2")])
+        self.assertEqual(self.storage.subscriber_ids(), [1])
+
+
+class MorningReportTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.storage = Storage(os.path.join(self.tmp.name, "t.db"))
+        self.storage.save_message(GROUP, 1, None, int(time.time()) - 10, "Вася", "привет")
+        self.sent = []
+
+        class Bot:
+            async def send_message(bot_self, chat_id, text, **kw):
+                bot_self.sent.append((chat_id, kw.get("message_thread_id")))
+
+        self.bot = Bot()
+        self.bot.sent = self.sent
+
+    def tearDown(self):
+        self.storage.close()
+        self.tmp.cleanup()
+
+    def test_general_when_news_id_zero(self):
+        asyncio.run(morning_report(self.bot, make_cfg(news_thread_id=0), self.storage, FakeAI()))
+        self.assertTrue(self.sent)
+        self.assertTrue(all(thread is None for _, thread in self.sent))
+
+    def test_news_thread_when_set(self):
+        asyncio.run(morning_report(self.bot, make_cfg(news_thread_id=42), self.storage, FakeAI()))
+        self.assertTrue(self.sent)
+        self.assertTrue(all(thread == 42 for chat, thread in self.sent if chat == GROUP))
+
+
+class PassTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.storage = Storage(os.path.join(self.tmp.name, "t.db"))
+        now = int(time.time())
+        self.storage.save_message(GROUP, 1, None, now - 100, "Вася", "продам модель порше")
+        self.storage.save_message(GROUP, 2, None, now - 50, "Вася", "ахаха")
+
+    def tearDown(self):
+        self.storage.close()
+        self.tmp.cleanup()
+
+    def test_pass_scores_and_summary(self):
+        text = asyncio.run(run_summary_pass(make_cfg(), self.storage, FakeAI()))
+        self.assertIn("саммари нейронки", text)
+        self.assertIn("тестовое саммари", text)
+        row = self.storage.db.execute("SELECT importance FROM messages WHERE message_id = 1").fetchone()
+        self.assertEqual(row["importance"], 9)
+        self.assertIsNotNone(self.storage.get_meta("last_pass_ts"))
+
+    def test_second_pass_empty(self):
+        asyncio.run(run_summary_pass(make_cfg(), self.storage, FakeAI()))
+        text = asyncio.run(run_summary_pass(make_cfg(), self.storage, FakeAI()))
+        self.assertIn("Важного ничего не случилось", text)
+
+    def test_ai_failure_fallback_scores(self):
+        class BrokenAI:
+            async def score_and_summarize(self, *a, **k):
+                raise RuntimeError("нет связи")
+
+        text = asyncio.run(run_summary_pass(make_cfg(), self.storage, BrokenAI()))
+        self.assertIn("Важного ничего не случилось", text)
+        row = self.storage.db.execute("SELECT importance FROM messages WHERE message_id = 1").fetchone()
+        self.assertEqual(row["importance"], 9)
+
+    def test_parse_score_reply_clamps(self):
+        scores, summary = parse_score_reply('{"scores": {"1": 15, "2": -3}, "summary": " ok "}')
+        self.assertEqual(scores, {1: 10, 2: 0})
+        self.assertEqual(summary, "ok")
+        with self.assertRaises(Exception):
+            parse_score_reply("не json")
+
+    def test_parse_score_reply_fenced_and_preamble(self):
+        scores, summary = parse_score_reply('```json\n{"scores": {"1": 9}, "summary": "s"}\n```')
+        self.assertEqual(scores, {1: 9})
+        scores, summary = parse_score_reply('Вот JSON: {"scores": {"2": 7}, "summary": "t"} hope it helps')
+        self.assertEqual(scores, {2: 7})
+        self.assertEqual(summary, "t")
+
+
+class SettingsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.storage = Storage(os.path.join(self.tmp.name, "t.db"))
+        self.answers = []
+        self.query_answers = []
+        self.env_path = os.path.join(self.tmp.name, ".env")
+        with open(self.env_path, "w", encoding="utf-8") as f:
+            f.write("AI_DAILY_CAP=1000\n")
+        self.cfg = make_cfg()
+        self.budget = AIBudget(1000, 400, clock=lambda: 0)
+
+        class Bot:
+            async def get_chat_member(self, chat_id, user_id):
+                return SimpleNamespace(status="administrator")
+
+        self.router = make_router(self.cfg, self.storage, FakeAI(), Bot(), BOT_ID, USERNAME, budget=self.budget)
+        router = self.router
+        self.settings_cb = next(h.callback for h in router.callback_query.handlers if h.callback.__name__ == "cb_settings")
+        self.set_cb = next(h.callback for h in router.callback_query.handlers if h.callback.__name__ == "cb_set")
+        self.private_cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "on_private")
+        self.env_patcher = patch(
+            "main.set_env_value", side_effect=lambda k, v: real_set_env_value(k, v, self.env_path)
+        )
+        self.env_patcher.start()
+
+    def tearDown(self):
+        self.env_patcher.stop()
+        self.storage.close()
+        self.tmp.cleanup()
+
+    def make_query(self, data):
+        async def answer(t, **kw):
+            self.answers.append(t)
+
+        async def qanswer(t=None, **kw):
+            self.query_answers.append(t)
+
+        return SimpleNamespace(
+            data=data, from_user=SimpleNamespace(id=1), answer=qanswer,
+            message=SimpleNamespace(answer=answer),
+        )
+
+    def make_message(self, text):
+        async def answer(t, **kw):
+            self.answers.append(t)
+
+        return SimpleNamespace(
+            text=text, chat=SimpleNamespace(id=42, type="private"),
+            from_user=SimpleNamespace(id=1, is_bot=False, full_name="Вася", username="vasya"),
+            answer=answer,
+        )
+
+    def test_settings_lists_current_values(self):
+        asyncio.run(self.settings_cb(self.make_query("settings")))
+        self.assertIn("Настройки бота", self.answers[-1])
+
+    def test_set_flow_applies_live(self):
+        asyncio.run(self.set_cb(self.make_query("set:AI_DAILY_CAP")))
+        asyncio.run(self.private_cb(self.make_message("500")))
+        self.assertEqual(self.cfg.ai_daily_cap, 500)
+        self.assertEqual(self.budget.daily_cap, 500)
+        with open(self.env_path, encoding="utf-8") as f:
+            self.assertIn("AI_DAILY_CAP=500", f.read())
+        self.assertIn("Применил AI_DAILY_CAP=500", self.answers[-1])
+
+    def test_invalid_value_reprompts(self):
+        asyncio.run(self.set_cb(self.make_query("set:CACHE_MIN_IMPORTANCE")))
+        asyncio.run(self.private_cb(self.make_message("99")))
+        self.assertIn("Не подошло", self.answers[-1])
+        self.assertEqual(self.cfg.cache_min_importance, 8)
+        asyncio.run(self.private_cb(self.make_message("7")))
+        self.assertEqual(self.cfg.cache_min_importance, 7)
+
+    def test_summary_command_updates_cache(self):
+        cb = next(h.callback for h in self.router.message.handlers if h.callback.__name__ == "cmd_summary")
+        path = os.path.join(self.tmp.name, "cache.txt")
+        with patch("main.CACHE_PATH", path):
+            asyncio.run(cb(self.make_message("/summary")))
+        self.assertIn("Саммари обновлено", self.answers[-1])
+        with open(path, encoding="utf-8") as f:
+            self.assertIn("саммари нейронки", f.read())
+
+    def test_non_admin_denied(self):
+        class OutsiderBot:
+            async def get_chat_member(self, chat_id, user_id):
+                raise TelegramBadRequest(None, "not in group")
+
+        router = make_router(self.cfg, self.storage, FakeAI(), OutsiderBot(), BOT_ID, USERNAME)
+        cb = next(h.callback for h in router.callback_query.handlers if h.callback.__name__ == "cb_settings")
+        asyncio.run(cb(self.make_query("settings")))
+        self.assertIn("Только админы группы.", self.query_answers)
+
+
+if __name__ == "__main__":
+    unittest.main()

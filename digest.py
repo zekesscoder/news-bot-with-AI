@@ -54,6 +54,76 @@ async def _topic_content(msgs, tz, bot, group_id):
     return "\n".join(lines), images
 
 
+def split_text(text: str, limit: int = MAX_MESSAGE_CHARS) -> list[str]:
+    parts = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut <= 0:
+            cut = limit
+        parts.append(text[:cut])
+        text = text[cut:].lstrip("\n")
+    if text:
+        parts.append(text)
+    return parts
+
+
+CACHE_KEYWORDS = (
+    "куп", "заказ", "прода", "оплат", "руль", "заезд", "гонк", "встреч",
+    "сбор", "правил", "анонс", "стрим", "эфир", "новост",
+)
+
+
+def heuristic_score(text: str, has_photo: bool) -> int:
+    low = (text or "").lower()
+    if any(k in low for k in ("правил", "анонс", "объяв", "продам", "продаю", "новост", "релиз", "обновлен")):
+        return 9
+    if has_photo or any(k in low for k in ("куп", "заказ", "заезд", "гонк", "встреч", "сбор", "стрим", "эфир")):
+        return 7
+    if "?" in (text or "") or len(text or "") >= 120:
+        return 5
+    return 1
+
+
+def _important(m) -> bool:
+    return heuristic_score(m["text"], bool(m["photo_file_id"])) >= 5
+
+
+def build_pass_cache(sections: list[str], stamp: str) -> str:
+    if not sections:
+        return f"<b>Че там в чате</b> (саммари нейронки, {stamp})\n\nВажного ничего не случилось."
+    return f"<b>Че там в чате</b> (саммари нейронки, {stamp})\n\n" + "\n\n".join(sections)
+
+
+def build_cache(storage, group_id, tz_offset_hours=3, now_ts=None) -> str:
+    tz = timezone(timedelta(hours=tz_offset_hours))
+    end = int(now_ts if now_ts is not None else time.time())
+    start = end - DAY_SECONDS
+    rows = storage.messages_between(group_id, start, end)
+    stamp = f"{datetime.fromtimestamp(end, tz):%d.%m %H:%M}"
+    if not rows:
+        return f"<b>Че там в чате</b> (сводка без AI, {stamp})\n\nЗа сутки сообщений не было."
+    topics = {}
+    for row in rows:
+        topics.setdefault(row["thread_id"], []).append(row)
+    lines = [f"<b>Че там в чате</b> (сводка без AI, собрана {stamp}; только важное)", ""]
+    for thread_id, msgs in topics.items():
+        name = "General" if thread_id is None else (storage.topic_name(group_id, thread_id) or f"Ветка {thread_id}")
+        counts = {}
+        for m in msgs:
+            counts[m["sender"]] = counts.get(m["sender"], 0) + 1
+        top = sorted(counts.items(), key=lambda kv: -kv[1])[:3]
+        authors = ", ".join(f"{html.escape(n)} ({c})" for n, c in top)
+        important = [m for m in msgs if _important(m)]
+        lines.append(f"<b>{html.escape(name)}</b>: {len(msgs)} сообщений, важных {len(important)}. Активнее всех: {authors}.")
+        for m in important[-3:]:
+            # якорь должен быть однострочным: split_text режет по строкам и не должен рвать тег
+            text = html.escape(" ".join((m["text"] or "[фото]").split())[:150])
+            link = _message_link(group_id, m["thread_id"], m["message_id"])
+            lines.append(f"  [{datetime.fromtimestamp(m['ts'], tz):%H:%M}] {html.escape(m['sender'])}: <a href=\"{link}\">{text}</a>")
+        lines.append("")
+    return "\n".join(lines)
+
+
 async def build_digest(storage, group_id, ai, bot=None, now_ts=None, tz_offset_hours=3):
     tz = timezone(timedelta(hours=tz_offset_hours))
     end = int(now_ts if now_ts is not None else time.time())
