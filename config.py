@@ -15,6 +15,7 @@ class Config:
     tz_offset_hours: int
     ai_daily_cap: int = 1000
     ai_digest_reserve: int = 400
+    ai_vision_fallback: str = "google/gemma-4-31b-it:free"
     morning_hour: int = 9
     news_thread_id: int = 0
     summary_hours: str = "9,14,18"
@@ -22,7 +23,8 @@ class Config:
 
 
 def load_config() -> Config:
-    load_dotenv()
+    # .env — источник правды: переменные окружения процесса не должны перебивать файл
+    load_dotenv(override=True)
     token = os.getenv("TG_BOT_TOKEN", "")
     if not token:
         raise SystemExit("Заполни TG_BOT_TOKEN в .env (шаблон: .env.example)")
@@ -32,6 +34,7 @@ def load_config() -> Config:
         ai_api_key=os.getenv("AI_API_KEY", ""),
         ai_base_url=os.getenv("AI_BASE_URL", "https://openrouter.ai/api/v1"),
         ai_model=os.getenv("AI_MODEL", "google/gemma-4-31b-it:free"),
+        ai_vision_fallback=os.getenv("AI_VISION_FALLBACK", "google/gemma-4-31b-it:free"),
         digest_hour=int(os.getenv("DIGEST_HOUR", "18")),
         tz_offset_hours=int(os.getenv("TZ_OFFSET_HOURS", "3")),
         ai_daily_cap=int(os.getenv("AI_DAILY_CAP", "1000")),

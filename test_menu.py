@@ -4,6 +4,7 @@ import re
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -13,7 +14,7 @@ from ai import parse_score_reply
 from config import Config
 from config import set_env_value as real_set_env_value
 from digest import build_cache, split_text
-from main import AIBudget, PRIVATE_MENU_TEXT, mail_parts, make_router, morning_report, run_summary_pass
+from main import AIBudget, BACKGROUND_COOLDOWN, PRIVATE_MENU_TEXT, mail_parts, make_router, morning_report, pick_background, run_summary_pass
 from storage import Storage
 
 GROUP = -100123
@@ -27,6 +28,11 @@ class FakeAI:
 
     async def score_and_summarize(self, name, block, threshold):
         return {1: 9}, "тестовое саммари"
+
+    async def chat_reply(self, rules, context, text, sender, images=(), background="", calm=False):
+        self.last_background = background
+        self.last_calm = calm
+        return "[ок] привет"
 
 
 def make_cfg(**kw):
@@ -327,12 +333,16 @@ class SettingsTest(unittest.TestCase):
             f.write("AI_DAILY_CAP=1000\n")
         self.cfg = make_cfg()
         self.budget = AIBudget(1000, 400, clock=lambda: 0)
+        self.sent = []
 
-        class Bot:
-            async def get_chat_member(self, chat_id, user_id):
-                return SimpleNamespace(status="administrator")
+        async def get_chat_member(chat_id, user_id):
+            return SimpleNamespace(status="administrator")
 
-        self.router = make_router(self.cfg, self.storage, FakeAI(), Bot(), BOT_ID, USERNAME, budget=self.budget)
+        async def send_message(chat_id, text, **kw):
+            self.sent.append((chat_id, kw.get("message_thread_id")))
+
+        bot = SimpleNamespace(get_chat_member=get_chat_member, send_message=send_message)
+        self.router = make_router(self.cfg, self.storage, FakeAI(), bot, BOT_ID, USERNAME, budget=self.budget)
         router = self.router
         self.settings_cb = next(h.callback for h in router.callback_query.handlers if h.callback.__name__ == "cb_settings")
         self.set_cb = next(h.callback for h in router.callback_query.handlers if h.callback.__name__ == "cb_set")
@@ -366,6 +376,7 @@ class SettingsTest(unittest.TestCase):
         return SimpleNamespace(
             text=text, chat=SimpleNamespace(id=42, type="private"),
             from_user=SimpleNamespace(id=1, is_bot=False, full_name="Вася", username="vasya"),
+            message_id=1,
             answer=answer,
         )
 
@@ -398,6 +409,8 @@ class SettingsTest(unittest.TestCase):
         self.assertIn("Саммари обновлено", self.answers[-1])
         with open(path, encoding="utf-8") as f:
             self.assertIn("саммари нейронки", f.read())
+        self.assertTrue(self.sent)
+        self.assertTrue(all(thread is None for _, thread in self.sent))
 
     def test_non_admin_denied(self):
         class OutsiderBot:
@@ -408,6 +421,62 @@ class SettingsTest(unittest.TestCase):
         cb = next(h.callback for h in router.callback_query.handlers if h.callback.__name__ == "cb_settings")
         asyncio.run(cb(self.make_query("settings")))
         self.assertIn("Только админы группы.", self.query_answers)
+
+
+class UserNoteTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.storage = Storage(os.path.join(self.tmp.name, "t.db"))
+        self.answers = []
+
+        async def get_chat_member(chat_id, user_id):
+            return SimpleNamespace(status="administrator")
+
+        bot = SimpleNamespace(get_chat_member=get_chat_member)
+        self.ai = FakeAI()
+        router = make_router(make_cfg(), self.storage, self.ai, bot, BOT_ID, USERNAME)
+        self.user_cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "cmd_user")
+        self.group_cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "on_group_message")
+
+    def tearDown(self):
+        self.storage.close()
+        self.tmp.cleanup()
+
+    def make_message(self, text, username="vasya"):
+        async def answer(t, **kw):
+            self.answers.append(t)
+
+        return SimpleNamespace(
+            text=text, caption=None, entities=None, caption_entities=None,
+            reply_to_message=SimpleNamespace(text="реплика бота", from_user=SimpleNamespace(id=BOT_ID, full_name="Бот")),
+            photo=None, document=None, audio=None, voice=None, video=None, video_note=None,
+            sticker=None, animation=None,
+            chat=SimpleNamespace(id=GROUP, type="supergroup"),
+            from_user=SimpleNamespace(id=1, is_bot=False, full_name="Вася", username=username),
+            message_id=1, message_thread_id=None,
+            date=datetime.now(timezone.utc),
+            answer=answer,
+        )
+
+    def test_set_show_overwrite(self):
+        asyncio.run(self.user_cb(self.make_message("/user @Vasya любит мозы и симрейсинг")))
+        self.assertEqual(self.storage.get_user_note("vasya"), "любит мозы и симрейсинг")
+        asyncio.run(self.user_cb(self.make_message("/user @vasya")))
+        self.assertIn("любит мозы", self.answers[-1])
+        asyncio.run(self.user_cb(self.make_message("/user @vasya теперь только гонки")))
+        self.assertEqual(self.storage.get_user_note("vasya"), "теперь только гонки")
+
+    def test_background_reaches_ai(self):
+        self.storage.set_user_note("vasya", "боится клоунов")
+        asyncio.run(self.group_cb(self.make_message("привет")))
+        self.assertEqual(self.ai.last_background, "боится клоунов")
+
+    def test_background_not_every_message(self):
+        self.storage.set_user_note("vasya", "боится клоунов")
+        last = {}
+        self.assertEqual(pick_background(self.storage, 1, "vasya", last, 1000.0), "боится клоунов")
+        self.assertEqual(pick_background(self.storage, 1, "vasya", last, 1001.0), "")
+        self.assertEqual(pick_background(self.storage, 1, "vasya", last, 1000.0 + BACKGROUND_COOLDOWN), "боится клоунов")
 
 
 if __name__ == "__main__":

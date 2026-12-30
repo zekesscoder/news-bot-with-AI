@@ -26,6 +26,10 @@ CREATE TABLE IF NOT EXISTS topics (
 CREATE TABLE IF NOT EXISTS subscriptions (
     user_id INTEGER PRIMARY KEY
 );
+CREATE TABLE IF NOT EXISTS user_notes (
+    username TEXT PRIMARY KEY,
+    note     TEXT NOT NULL
+);
 """
 
 
@@ -63,6 +67,17 @@ class Storage:
             [(int(v), chat_id, int(k)) for k, v in levels.items()],
         )
         self.db.commit()
+
+    def set_user_note(self, username, note):
+        self.db.execute(
+            "INSERT INTO user_notes (username, note) VALUES (?, ?) ON CONFLICT(username) DO UPDATE SET note = excluded.note",
+            (username, note),
+        )
+        self.db.commit()
+
+    def get_user_note(self, username):
+        row = self.db.execute("SELECT note FROM user_notes WHERE username = ?", (username,)).fetchone()
+        return row["note"] if row else None
 
     def get_meta(self, key, default=None):
         row = self.db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()

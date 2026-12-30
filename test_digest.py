@@ -1,11 +1,12 @@
 import asyncio
+import json
 import os
 import tempfile
 import unittest
 
 from config import Config
-from digest import MAX_IMAGES_PER_TOPIC, MAX_MESSAGE_CHARS, build_digest
-from main import AIBudget, send_digest
+from digest import MAX_IMAGES_PER_TOPIC, MAX_MESSAGE_CHARS, build_digest, format_help
+from main import AIBudget, seed_topics, send_digest
 from storage import Storage
 
 GROUP = -100123
@@ -21,6 +22,9 @@ class FakeAI:
         if self.summary_len:
             return f"{topic_name}: " + "я" * self.summary_len
         return f"сводка: {topic_name}"
+
+    async def vision_summarize(self, topic_name, block, images):
+        return await self.summarize(topic_name, block, images)
 
 
 class FakeBot:
@@ -130,9 +134,10 @@ class DigestTest(unittest.TestCase):
 
     def test_photo_vision_fail_text_fallback_and_stub(self):
         class NoVisionAI:
+            async def vision_summarize(self, topic_name, block, images):
+                return None
+
             async def summarize(self, topic_name, block, images=()):
-                if images:
-                    raise RuntimeError("503")
                 return "сводка без фото"
 
         self.save(1, self.now - 60, thread_id=2, text="купил кокпит", photo_file_id="ph1")
@@ -140,6 +145,29 @@ class DigestTest(unittest.TestCase):
         joined = "\n".join(parts)
         self.assertIn("сводка без фото", joined)
         self.assertIn("Там прикреплено фото, но я пока еще глупый и слепой, так что смотрите сами.", joined)
+
+    def test_format_help_bold_and_links(self):
+        out = format_help("**iRating** — skill. https://iracing.com/x & y")
+        self.assertIn("<b>iRating</b>", out)
+        self.assertIn('<a href="https://iracing.com/x', out)
+        self.assertIn("&amp;", out)
+        self.assertNotIn("**", out)
+
+    def test_format_help_strips_headers_and_tables(self):
+        out = format_help("### Заголовок\n| Трек | Почему |\n|---|---|\n| Monza | прямые |")
+        self.assertNotIn("###", out)
+        self.assertNotIn("|---", out)
+        self.assertIn("Заголовок", out)
+        self.assertIn("Monza — прямые", out)
+
+    def test_general_name_from_topics(self):
+        path = os.path.join(self.tmp.name, "topics.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"None": "Флудилка"}, f)
+        seed_topics(self.storage, GROUP, path)
+        self.save(1, self.now - 60)
+        parts = asyncio.run(build_digest(self.storage, GROUP, FakeAI(), now_ts=self.now))
+        self.assertIn("Флудилка", "\n".join(parts))
 
     def test_message_links_in_context(self):
         self.save(1, self.now - 60, thread_id=2, text="купил кокпит")

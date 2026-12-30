@@ -54,6 +54,23 @@ async def _topic_content(msgs, tz, bot, group_id):
     return "\n".join(lines), images
 
 
+def format_help(text: str) -> str:
+    lines = []
+    for ln in html.escape(text).split("\n"):
+        s = ln.strip()
+        if "|" in s and "-" in s and re.fullmatch(r"[\s|:\-]+", s):
+            continue
+        s = re.sub(r"^#{1,6}\s*", "", s)
+        if s.startswith("|"):
+            s = s.strip("|")
+            s = re.sub(r"\s*\|\s*", " — ", s)
+        lines.append(s)
+    t = "\n".join(lines)
+    t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t, flags=re.S)
+    t = re.sub(r"https?://[^\s<]+", lambda m: f'<a href="{m.group(0)}">{m.group(0)}</a>', t)
+    return t
+
+
 def split_text(text: str, limit: int = MAX_MESSAGE_CHARS) -> list[str]:
     parts = []
     while len(text) > limit:
@@ -142,7 +159,7 @@ async def build_digest(storage, group_id, ai, bot=None, now_ts=None, tz_offset_h
 
     async def section(thread_id, msgs):
         if thread_id is None:
-            name = "General"
+            name = storage.get_meta(f"general_name_{group_id}") or "General"
         else:
             name = storage.topic_name(group_id, thread_id) or f"Ветка {thread_id}"
         block, images = await _topic_content(msgs, tz, bot, group_id)
@@ -153,8 +170,8 @@ async def build_digest(storage, group_id, ai, bot=None, now_ts=None, tz_offset_h
         vision_ok = False
         if images:
             try:
-                summary = await ai.summarize(name, block, images)
-                vision_ok = True
+                summary = await ai.vision_summarize(name, block, images)
+                vision_ok = summary is not None
             except Exception as exc:
                 if "per-day" in str(exc):
                     summary = "(AI недоступен: дневной лимит провайдера)"

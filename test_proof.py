@@ -61,14 +61,14 @@ class ProofTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def make_message(self, text="/proof war thunder лучше", reply=None):
-        async def answer(t):
+        async def answer(t, **kw):
             self.answers.append(t)
 
         return SimpleNamespace(
             text=text, caption=None, reply_to_message=reply,
             chat=SimpleNamespace(id=GROUP, type="supergroup"),
             from_user=SimpleNamespace(id=1, is_bot=False, full_name="Вася", username="vasya"),
-            message_thread_id=None,
+            message_id=1, message_thread_id=None,
             answer=answer,
         )
 
