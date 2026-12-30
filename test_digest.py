@@ -3,7 +3,9 @@ import os
 import tempfile
 import unittest
 
+from config import Config
 from digest import MAX_IMAGES_PER_TOPIC, MAX_MESSAGE_CHARS, build_digest
+from main import AIBudget, send_digest
 from storage import Storage
 
 GROUP = -100123
@@ -182,6 +184,25 @@ class DigestTest(unittest.TestCase):
         self.assertEqual(len(parts), 1)
         self.assertIn("партия вами недовольна", parts[0])
         self.assertNotIn("Технопорно", parts[0])
+
+
+class DigestBudgetTest(unittest.TestCase):
+    def test_skip_when_budget_exhausted(self):
+        sent = []
+
+        class Bot:
+            async def send_message(self, chat_id, text, **kw):
+                sent.append(text)
+
+        budget = AIBudget(1, 0, clock=lambda: 0)
+        budget.spend()
+        cfg = Config(
+            tg_token="x", group_id=GROUP, ai_api_key="", ai_base_url="", ai_model="",
+            digest_hour=18, tz_offset_hours=3,
+        )
+        asyncio.run(send_digest(Bot(), cfg, None, None, budget))
+        self.assertEqual(len(sent), 1)
+        self.assertIn("бюджет AI исчерпан", sent[0])
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 
 from ai import CODE_REFUSAL, EMPTY_REPLY, MAX_REPLY_CHARS, AI, guard_reply
-from main import RateLimiter
+from main import AIBudget, RateLimiter
 
 
 class GuardTest(unittest.TestCase):
@@ -96,6 +96,32 @@ class RateLimiterTest(unittest.TestCase):
         self.assertFalse(self.limiter.allow(99))
         self.t[0] += 86400
         self.assertTrue(self.limiter.allow(99))
+
+
+class AIBudgetTest(unittest.TestCase):
+    def test_chat_stops_at_reserve(self):
+        b = AIBudget(10, 4, clock=lambda: 0)
+        for _ in range(6):
+            b.spend()
+        self.assertFalse(b.chat_allowed())
+        self.assertTrue(b.digest_allowed())
+
+    def test_digest_stops_at_cap(self):
+        b = AIBudget(10, 4, clock=lambda: 0)
+        for _ in range(10):
+            b.spend()
+        self.assertFalse(b.digest_allowed())
+
+    def test_day_rollover_resets(self):
+        t = [0]
+        b = AIBudget(10, 4, clock=lambda: t[0])
+        for _ in range(10):
+            b.spend()
+        b.tired_sent = True
+        t[0] = 86400
+        self.assertTrue(b.chat_allowed())
+        self.assertEqual(b.used, 0)
+        self.assertFalse(b.tired_sent)
 
 
 if __name__ == "__main__":

@@ -4,13 +4,15 @@ import os
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
+from unittest.mock import patch
 from types import SimpleNamespace
 
 from aiogram.types import MessageEntity, User
 
 from ai import CODE_REFUSAL
-from config import load_rules
-from main import _is_addressed, _thread_context, chat_answer, decorate_reply, seed_topics
+from config import Config, load_rules
+from main import AIBudget, FILE_REPLIES, STICKER_REPLIES, TIRED_MESSAGE, _is_addressed, _thread_context, chat_answer, decorate_reply, load_allowed_topics, make_router, seed_topics
 from storage import Storage
 
 BOT_ID = 777
@@ -186,6 +188,263 @@ class ChatFallbackTest(unittest.TestCase):
         self.assertEqual(ai.calls, 1)
         self.assertIn("партия вами недовольна", answer)
         self.assertFalse(ok)
+
+
+class MediaShameTest(unittest.TestCase):
+    class NoAI:
+        async def chat_reply(self, *a, **k):
+            raise AssertionError("AI не должен вызываться на вложение")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.storage = Storage(os.path.join(self.tmp.name, "t.db"))
+        self.answers = []
+
+        self.cfg = Config(
+            tg_token="x", group_id=GROUP, ai_api_key="", ai_base_url="", ai_model="",
+            digest_hour=18, tz_offset_hours=3,
+        )
+        self.build_callbacks()
+
+    def build_callbacks(self):
+        router = make_router(self.cfg, self.storage, self.NoAI(), SimpleNamespace(), BOT_ID, USERNAME)
+        self.group_cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "on_group_message")
+        self.private_cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "on_private")
+
+    def tearDown(self):
+        self.storage.close()
+        self.tmp.cleanup()
+
+    def make_sticker_message(self, chat_id=GROUP, sticker=True):
+        async def answer(text):
+            self.answers.append(text)
+
+        return SimpleNamespace(
+            text=None, caption=None, entities=None, caption_entities=None,
+            reply_to_message=None, photo=None, document=None,
+            audio=None, voice=None, video=None, video_note=None,
+            sticker=SimpleNamespace(file_id="s") if sticker else None,
+            animation=None if sticker else SimpleNamespace(file_id="a"),
+            chat=SimpleNamespace(id=chat_id, type="supergroup" if chat_id == GROUP else "private"),
+            from_user=SimpleNamespace(id=1, is_bot=False, full_name="Вася", username="vasya"),
+            message_id=1, message_thread_id=None,
+            date=datetime.now(timezone.utc),
+            answer=answer,
+        )
+
+    def test_group_sticker_shames_without_ai(self):
+        asyncio.run(self.group_cb(self.make_sticker_message()))
+        self.assertEqual(len(self.answers), 1)
+        self.assertIn(self.answers[0], STICKER_REPLIES)
+
+    def test_group_animation_shames(self):
+        asyncio.run(self.group_cb(self.make_sticker_message(sticker=False)))
+        self.assertEqual(len(self.answers), 1)
+        self.assertIn(self.answers[0], STICKER_REPLIES)
+
+    def test_cooldown_swallows_second_sticker(self):
+        asyncio.run(self.group_cb(self.make_sticker_message()))
+        asyncio.run(self.group_cb(self.make_sticker_message()))
+        self.assertEqual(len(self.answers), 1)
+
+    def test_private_sticker_shames(self):
+        asyncio.run(self.private_cb(self.make_sticker_message(chat_id=42)))
+        self.assertEqual(len(self.answers), 1)
+        self.assertIn(self.answers[0], STICKER_REPLIES)
+
+    def make_file_message(self, mime="text/plain"):
+        async def answer(text):
+            self.answers.append(text)
+
+        return SimpleNamespace(
+            text=None, caption=None, entities=None, caption_entities=None,
+            reply_to_message=None, photo=None,
+            document=SimpleNamespace(mime_type=mime, file_id="f"),
+            audio=None, voice=None, video=None, video_note=None,
+            sticker=None, animation=None,
+            chat=SimpleNamespace(id=GROUP, type="supergroup"),
+            from_user=SimpleNamespace(id=1, is_bot=False, full_name="Вася", username="vasya"),
+            message_id=2, message_thread_id=None,
+            date=datetime.now(timezone.utc),
+            answer=answer,
+        )
+
+    def make_media_message(self, field):
+        m = self.make_sticker_message()
+        m.sticker = None
+        m.animation = None
+        setattr(m, field, SimpleNamespace(file_id="x"))
+        return m
+
+    def test_group_file_shames_without_ai(self):
+        asyncio.run(self.group_cb(self.make_file_message()))
+        self.assertEqual(len(self.answers), 1)
+        self.assertIn(self.answers[0], FILE_REPLIES)
+
+    def test_private_file_shames(self):
+        asyncio.run(self.private_cb(self.make_file_message()))
+        self.assertEqual(len(self.answers), 1)
+        self.assertIn(self.answers[0], FILE_REPLIES)
+
+    def test_image_document_not_shamed(self):
+        asyncio.run(self.group_cb(self.make_file_message(mime="image/png")))
+        self.assertEqual(self.answers, [])
+
+    def test_audio_voice_video_video_note_shame(self):
+        for field in ("audio", "voice", "video", "video_note"):
+            with self.subTest(field=field):
+                self.answers.clear()
+                self.build_callbacks()
+                asyncio.run(self.group_cb(self.make_media_message(field)))
+                self.assertEqual(len(self.answers), 1)
+                self.assertIn(self.answers[0], FILE_REPLIES)
+
+    def test_sticker_and_file_cooldowns_independent(self):
+        asyncio.run(self.group_cb(self.make_sticker_message()))
+        asyncio.run(self.group_cb(self.make_file_message()))
+        self.assertEqual(len(self.answers), 2)
+
+
+class BudgetGateTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.storage = Storage(os.path.join(self.tmp.name, "t.db"))
+        self.answers = []
+
+        class NoAI:
+            async def chat_reply(self, *a, **k):
+                raise AssertionError("AI не должен вызываться при исчерпанном бюджете")
+
+        self.budget = AIBudget(2, 1, clock=lambda: 0)
+        self.budget.spend()
+        cfg = Config(
+            tg_token="x", group_id=GROUP, ai_api_key="", ai_base_url="", ai_model="",
+            digest_hour=18, tz_offset_hours=3,
+        )
+        router = make_router(cfg, self.storage, NoAI(), SimpleNamespace(), BOT_ID, USERNAME, budget=self.budget)
+        self.cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "on_private")
+
+    def tearDown(self):
+        self.storage.close()
+        self.tmp.cleanup()
+
+    def make_message(self, user_id=1):
+        async def answer(t):
+            self.answers.append(t)
+
+        return SimpleNamespace(
+            text="привет", caption=None, entities=None, caption_entities=None,
+            reply_to_message=None, photo=None, document=None,
+            audio=None, voice=None, video=None, video_note=None,
+            sticker=None, animation=None,
+            chat=SimpleNamespace(id=42, type="private"),
+            from_user=SimpleNamespace(id=user_id, is_bot=False, full_name="Вася", username="vasya"),
+            message_id=1, message_thread_id=None,
+            date=datetime.now(timezone.utc),
+            answer=answer,
+        )
+
+    def test_tired_message_once_per_day(self):
+        asyncio.run(self.cb(self.make_message()))
+        self.assertEqual(self.answers, [TIRED_MESSAGE])
+        asyncio.run(self.cb(self.make_message(user_id=2)))
+        self.assertEqual(self.answers, [TIRED_MESSAGE])
+
+
+class AllowedTopicsLoadTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "topics.json")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, content):
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(content)
+
+    def test_valid_keys(self):
+        self.write(json.dumps({"2": "Технопорно", "bad": "x", "3": ""}))
+        self.assertEqual(load_allowed_topics(self.path), {2, 3})
+
+    def test_broken_json(self):
+        self.write("{не json")
+        self.assertEqual(load_allowed_topics(self.path), set())
+
+    def test_missing_file(self):
+        self.assertEqual(load_allowed_topics(self.path), set())
+
+
+class TopicGateTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.storage = Storage(os.path.join(self.tmp.name, "t.db"))
+        self.answers = []
+
+        class NoAI:
+            async def chat_reply(self, *a, **k):
+                raise AssertionError("AI не должен вызываться в тесте гейта")
+
+        cfg = Config(
+            tg_token="x", group_id=GROUP, ai_api_key="", ai_base_url="", ai_model="",
+            digest_hour=18, tz_offset_hours=3,
+        )
+        router = make_router(cfg, self.storage, NoAI(), SimpleNamespace(), BOT_ID, USERNAME)
+        self.group_cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "on_group_message")
+        self.id_cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "cmd_id")
+        self.trig_patcher = patch(
+            "main.load_triggers",
+            return_value=[
+                {"patterns": ["тест"], "replies": ["да"]},
+                {"patterns": ["проверка"], "replies": ["да2"]},
+            ],
+        )
+        self.trig_patcher.start()
+        self.topics_patcher = patch("main.load_allowed_topics", return_value={2})
+        self.topics_patcher.start()
+
+    def tearDown(self):
+        self.trig_patcher.stop()
+        self.topics_patcher.stop()
+        self.storage.close()
+        self.tmp.cleanup()
+
+    def make_message(self, text="тест", thread_id=2, chat_type="supergroup", chat_id=GROUP):
+        async def answer(t):
+            self.answers.append(t)
+
+        return SimpleNamespace(
+            text=text, caption=None, entities=None, caption_entities=None,
+            reply_to_message=None, photo=None, document=None,
+            audio=None, voice=None, video=None, video_note=None,
+            sticker=None, animation=None,
+            chat=SimpleNamespace(id=chat_id, type=chat_type),
+            from_user=SimpleNamespace(id=1, is_bot=False, full_name="Вася", username="vasya"),
+            message_id=1, message_thread_id=thread_id,
+            date=datetime.now(timezone.utc),
+            answer=answer,
+        )
+
+    def test_unlisted_thread_silent(self):
+        asyncio.run(self.group_cb(self.make_message(thread_id=99)))
+        self.assertEqual(self.answers, [])
+
+    def test_listed_thread_replies(self):
+        asyncio.run(self.group_cb(self.make_message(thread_id=2)))
+        self.assertEqual(self.answers, ["да"])
+
+    def test_general_replies(self):
+        asyncio.run(self.group_cb(self.make_message(thread_id=1)))
+        asyncio.run(self.group_cb(self.make_message(text="проверка", thread_id=None)))
+        self.assertEqual(self.answers, ["да", "да2"])
+
+    def test_private_replies(self):
+        asyncio.run(self.group_cb(self.make_message(chat_type="private", chat_id=42, thread_id=None)))
+        self.assertEqual(self.answers, ["да"])
+
+    def test_command_gated_in_unlisted_thread(self):
+        asyncio.run(self.id_cb(self.make_message(text="/id", thread_id=99)))
+        self.assertEqual(self.answers, [])
 
 
 if __name__ == "__main__":

@@ -13,6 +13,8 @@ class Config:
     ai_model: str
     digest_hour: int
     tz_offset_hours: int
+    ai_daily_cap: int = 1000
+    ai_digest_reserve: int = 400
 
 
 def load_config() -> Config:
@@ -28,6 +30,8 @@ def load_config() -> Config:
         ai_model=os.getenv("AI_MODEL", "google/gemma-4-31b-it:free"),
         digest_hour=int(os.getenv("DIGEST_HOUR", "18")),
         tz_offset_hours=int(os.getenv("TZ_OFFSET_HOURS", "3")),
+        ai_daily_cap=int(os.getenv("AI_DAILY_CAP", "1000")),
+        ai_digest_reserve=int(os.getenv("AI_DIGEST_RESERVE", "400")),
     )
 
 
