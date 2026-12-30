@@ -1,3 +1,4 @@
+import asyncio
 import html
 import time
 from datetime import datetime, timedelta, timezone
@@ -47,8 +48,7 @@ async def build_digest(storage, group_id, ai, bot=None, now_ts=None, tz_offset_h
     for row in rows:
         topics.setdefault(row["thread_id"], []).append(row)
 
-    sections = []
-    for thread_id, msgs in topics.items():
+    async def section(thread_id, msgs):
         if thread_id is None:
             name = "General"
         else:
@@ -62,7 +62,9 @@ async def build_digest(storage, group_id, ai, bot=None, now_ts=None, tz_offset_h
             summary = f"(AI недоступен: {exc})"
         if len(summary) > MAX_SUMMARY_CHARS:
             summary = summary[:MAX_SUMMARY_CHARS] + "…"
-        sections.append(f"<b>{html.escape(name)}</b>\n{html.escape(summary)}")
+        return f"<b>{html.escape(name)}</b>\n{html.escape(summary)}"
+
+    sections = await asyncio.gather(*(section(t, m) for t, m in topics.items()))
 
     header = f"<b>Дайджест за сутки</b> ({stamp})"
     parts = []
