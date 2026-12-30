@@ -19,7 +19,7 @@ class Config:
     morning_hour: int = 9
     news_thread_id: int = 0
     summary_hours: str = "9,14,18"
-    cache_min_importance: int = 8
+    cache_min_importance: int = 5
 
 
 def load_config() -> Config:
@@ -42,7 +42,7 @@ def load_config() -> Config:
         morning_hour=int(os.getenv("MORNING_HOUR", "9")),
         news_thread_id=int(os.getenv("NEWS_THREAD_ID", "0")),
         summary_hours=os.getenv("SUMMARY_HOURS", "9,14,18"),
-        cache_min_importance=int(os.getenv("CACHE_MIN_IMPORTANCE", "8")),
+        cache_min_importance=int(os.getenv("CACHE_MIN_IMPORTANCE", "5")),
     )
 
 

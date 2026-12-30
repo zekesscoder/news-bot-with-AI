@@ -212,6 +212,20 @@ async def run_summary_pass(cfg: Config, storage: Storage, ai: AI, budget=None) -
         storage.set_importance(cfg.group_id, scores)
         if summary:
             sections.append(f"<b>{html.escape(name)}</b>\n{_linkify(html.escape(summary))}")
+    if not sections:
+        act = []
+        for thread_id, msgs in topics.items():
+            if thread_id is None:
+                name = storage.get_meta(f"general_name_{cfg.group_id}") or "General"
+            else:
+                name = storage.topic_name(cfg.group_id, thread_id) or f"Ветка {thread_id}"
+            counts = {}
+            for m in msgs:
+                counts[m["sender"]] = counts.get(m["sender"], 0) + 1
+            top = sorted(counts.items(), key=lambda kv: -kv[1])[:3]
+            authors = ", ".join(f"{n} ({c})" for n, c in top)
+            act.append(f"{name}: {len(msgs)} сообщений, активнее всех: {authors}.")
+        sections = ["<b>Коротко по веткам</b>\n" + "\n".join(html.escape(a) for a in act)]
     return build_pass_cache(sections, stamp)
 
 

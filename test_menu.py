@@ -303,7 +303,7 @@ class PassTest(unittest.TestCase):
                 raise RuntimeError("нет связи")
 
         text = asyncio.run(run_summary_pass(make_cfg(), self.storage, BrokenAI()))
-        self.assertIn("Важного ничего не случилось", text)
+        self.assertIn("Коротко по веткам", text)
         row = self.storage.db.execute("SELECT importance FROM messages WHERE message_id = 1").fetchone()
         self.assertEqual(row["importance"], 9)
 
@@ -397,7 +397,7 @@ class SettingsTest(unittest.TestCase):
         asyncio.run(self.set_cb(self.make_query("set:CACHE_MIN_IMPORTANCE")))
         asyncio.run(self.private_cb(self.make_message("99")))
         self.assertIn("Не подошло", self.answers[-1])
-        self.assertEqual(self.cfg.cache_min_importance, 8)
+        self.assertEqual(self.cfg.cache_min_importance, 5)
         asyncio.run(self.private_cb(self.make_message("7")))
         self.assertEqual(self.cfg.cache_min_importance, 7)
 
