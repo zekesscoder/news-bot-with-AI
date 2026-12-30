@@ -9,9 +9,17 @@ MAX_SUMMARY_CHARS = 3500
 MAX_MESSAGE_CHARS = 3900
 MAX_IMAGES_PER_TOPIC = 8
 DAY_SECONDS = 86400
+PHOTO_STUB = "Там прикреплено фото, но я пока еще глупый и слепой, так что смотрите сами."
 
 
-async def _topic_content(msgs, tz, bot):
+def _message_link(group_id, thread_id, message_id):
+    internal = str(group_id).replace("-100", "", 1)
+    if thread_id is None:
+        return f"https://t.me/c/{internal}/{message_id}"
+    return f"https://t.me/c/{internal}/{thread_id}/{message_id}"
+
+
+async def _topic_content(msgs, tz, bot, group_id):
     lines = []
     images = []
     for m in msgs:
@@ -28,7 +36,10 @@ async def _topic_content(msgs, tz, bot):
             else:
                 marker = " [фото]"
         text = m["text"] or ""
-        lines.append(f"[{datetime.fromtimestamp(m['ts'], tz):%H:%M}] {m['sender']}: {text}{marker}")
+        link = _message_link(group_id, m["thread_id"], m["message_id"])
+        lines.append(
+            f"[{datetime.fromtimestamp(m['ts'], tz):%H:%M}] {m['sender']}: {text}{marker} ссылка: {link}"
+        )
     return "\n".join(lines), images
 
 
@@ -53,15 +64,27 @@ async def build_digest(storage, group_id, ai, bot=None, now_ts=None, tz_offset_h
             name = "General"
         else:
             name = storage.topic_name(group_id, thread_id) or f"Ветка {thread_id}"
-        block, images = await _topic_content(msgs, tz, bot)
+        block, images = await _topic_content(msgs, tz, bot, group_id)
         if len(block) > MAX_TOPIC_CHARS:
             block = block[-MAX_TOPIC_CHARS:]
-        try:
-            summary = await ai.summarize(name, block, images)
-        except Exception as exc:
-            summary = f"(AI недоступен: {exc})"
+        had_photos = any(m["photo_file_id"] for m in msgs)
+        summary = None
+        vision_ok = False
+        if images:
+            try:
+                summary = await ai.summarize(name, block, images)
+                vision_ok = True
+            except Exception:
+                summary = None
+        if summary is None:
+            try:
+                summary = await ai.summarize(name, block)
+            except Exception as exc:
+                summary = f"(AI недоступен: {exc})"
         if len(summary) > MAX_SUMMARY_CHARS:
             summary = summary[:MAX_SUMMARY_CHARS] + "…"
+        if had_photos and not vision_ok:
+            summary += "\n" + PHOTO_STUB
         return f"<b>{html.escape(name)}</b>\n{html.escape(summary)}"
 
     sections = await asyncio.gather(*(section(t, m) for t, m in topics.items()))

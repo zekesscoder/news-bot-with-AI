@@ -62,7 +62,7 @@ class Storage:
 
     def messages_between(self, chat_id, start_ts, end_ts):
         rows = self.db.execute(
-            """SELECT thread_id, ts, sender, text, photo_file_id FROM messages
+            """SELECT message_id, thread_id, ts, sender, text, photo_file_id FROM messages
                WHERE chat_id = ? AND ts >= ? AND ts < ?
                ORDER BY (thread_id IS NOT NULL), thread_id, ts""",
             (chat_id, start_ts, end_ts),

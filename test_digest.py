@@ -126,5 +126,25 @@ class DigestTest(unittest.TestCase):
         self.assertIn("AI недоступен", parts[0])
 
 
+    def test_photo_vision_fail_text_fallback_and_stub(self):
+        class NoVisionAI:
+            async def summarize(self, topic_name, block, images=()):
+                if images:
+                    raise RuntimeError("503")
+                return "сводка без фото"
+
+        self.save(1, self.now - 60, thread_id=2, text="купил кокпит", photo_file_id="ph1")
+        parts = asyncio.run(build_digest(self.storage, GROUP, NoVisionAI(), bot=FakeBot(), now_ts=self.now))
+        joined = "\n".join(parts)
+        self.assertIn("сводка без фото", joined)
+        self.assertIn("Там прикреплено фото, но я пока еще глупый и слепой, так что смотрите сами.", joined)
+
+    def test_message_links_in_context(self):
+        self.save(1, self.now - 60, thread_id=2, text="купил кокпит")
+        ai = FakeAI()
+        asyncio.run(build_digest(self.storage, GROUP, ai, now_ts=self.now))
+        self.assertIn("https://t.me/c/123/2/1", ai.calls[0][1])
+
+
 if __name__ == "__main__":
     unittest.main()
