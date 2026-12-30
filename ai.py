@@ -34,6 +34,7 @@ CODE_REFUSAL = (
     "Код и длинные тексты — не ко мне, я тут за порядком следую. "
     "Спроси что-нибудь про группу или правила."
 )
+EMPTY_REPLY = "Модель задумалась и промолчала. Повтори вопрос ещё раз."
 _TAGS = ("<context>", "</context>", "<user_message>", "</user_message>")
 
 
@@ -54,6 +55,8 @@ def _neutralize_tags(text: str) -> str:
 
 
 def guard_reply(text: str) -> str:
+    if not text.strip():
+        return EMPTY_REPLY
     if "```" in text:
         return CODE_REFUSAL
     if len(text) > MAX_REPLY_CHARS:
@@ -91,7 +94,8 @@ class AI:
         if self.client is None:
             return "(AI не настроен: заполни AI_API_KEY в .env)"
         text = f"Ветка: {topic_name}\n\nПереписка:\n{messages_block}"
-        return await self._complete(SYSTEM_PROMPT, text, images, 0.3, max_tokens=1500)
+        reply = await self._complete(SYSTEM_PROMPT, text, images, 0.3, max_tokens=3000)
+        return reply if reply.strip() else "(пустой ответ модели)"
 
     async def chat_reply(self, rules: str, context_block: str, user_text: str, sender: str, images=()) -> str:
         if self.client is None:
@@ -106,5 +110,5 @@ class AI:
             f"<user_message>\nОт: {_neutralize_tags(sender)}\n"
             f"{_neutralize_tags(user_text)}\n</user_message>"
         )
-        reply = await self._complete(system, text, images, 0.7, max_tokens=300)
+        reply = await self._complete(system, text, images, 0.7, max_tokens=1500)
         return guard_reply(reply)

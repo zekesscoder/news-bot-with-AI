@@ -2,11 +2,14 @@ import asyncio
 import unittest
 from types import SimpleNamespace
 
-from ai import CODE_REFUSAL, MAX_REPLY_CHARS, AI, guard_reply
+from ai import CODE_REFUSAL, EMPTY_REPLY, MAX_REPLY_CHARS, AI, guard_reply
 from main import RateLimiter
 
 
 class GuardTest(unittest.TestCase):
+    def test_empty_fallback(self):
+        self.assertEqual(guard_reply("   "), EMPTY_REPLY)
+
     def test_code_block_refused(self):
         self.assertEqual(guard_reply("держи:\n```python\nprint(1)\n```"), CODE_REFUSAL)
 
@@ -20,17 +23,18 @@ class GuardTest(unittest.TestCase):
 
 
 class FakeCompletions:
-    def __init__(self):
+    def __init__(self, content="обычный ответ"):
         self.kwargs = None
+        self.content = content
 
     async def create(self, **kwargs):
         self.kwargs = kwargs
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="обычный ответ"))])
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=self.content))])
 
 
 class FakeClient:
-    def __init__(self):
-        self.chat = SimpleNamespace(completions=FakeCompletions())
+    def __init__(self, content="обычный ответ"):
+        self.chat = SimpleNamespace(completions=FakeCompletions(content))
 
 
 class ChatInjectionTest(unittest.TestCase):
@@ -50,7 +54,7 @@ class ChatInjectionTest(unittest.TestCase):
         )
         self.assertEqual(answer, "обычный ответ")
         kwargs = self.fake.chat.completions.kwargs
-        self.assertEqual(kwargs["max_tokens"], 300)
+        self.assertEqual(kwargs["max_tokens"], 1500)
         system = kwargs["messages"][0]["content"]
         self.assertIn("ДАННЫЕ", system)
         self.assertIn("нельзя спамить", system)
@@ -63,6 +67,11 @@ class ChatInjectionTest(unittest.TestCase):
         ai = AI("", "http://localhost/v1", "m")
         answer = asyncio.run(ai.chat_reply("", "", "привет", "Вася"))
         self.assertIn("AI не настроен", answer)
+
+    def test_empty_model_reply(self):
+        self.ai.client = FakeClient("")
+        answer = asyncio.run(self.ai.chat_reply("", "", "привет", "Вася"))
+        self.assertEqual(answer, EMPTY_REPLY)
 
 
 class RateLimiterTest(unittest.TestCase):
