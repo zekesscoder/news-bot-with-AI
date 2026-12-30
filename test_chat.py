@@ -128,17 +128,14 @@ class PersonaTest(unittest.TestCase):
     def test_karkusha_prefix(self):
         self.assertEqual(decorate_reply("[ок] привет", "karkusha", None), "Токсичный ты каркуша... привет")
 
-    def test_zekess_positive(self):
-        self.assertEqual(
-            decorate_reply("[ок] совет", None, "Максим (Zekess)"),
-            "Да хозяин, повинуюсь хозяин. совет",
-        )
+    def test_zekess_no_prefix(self):
+        self.assertEqual(decorate_reply("[ок] совет", None, "Максим (Zekess)"), "совет")
 
-    def test_zekess_refusal(self):
-        self.assertEqual(decorate_reply("[отказ] не буду", "zekess", None), "Извините хозяин, не буду")
+    def test_zekess_refusal_no_prefix(self):
+        self.assertEqual(decorate_reply("[отказ] не буду", "zekess", None), "не буду")
 
-    def test_zekess_canned_refusal(self):
-        self.assertTrue(decorate_reply(CODE_REFUSAL, "zekess", None).startswith("Извините хозяин"))
+    def test_zekess_canned_refusal_no_prefix(self):
+        self.assertEqual(decorate_reply(CODE_REFUSAL, "zekess", None), CODE_REFUSAL)
 
     def test_plain_user_marker_stripped(self):
         self.assertEqual(decorate_reply("[ок] привет", "someone", None), "привет")

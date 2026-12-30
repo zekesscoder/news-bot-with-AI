@@ -123,16 +123,10 @@ class AIBudget:
 
 
 def decorate_reply(answer: str, username: str | None, full_name: str | None) -> str:
-    negative = answer.startswith("[отказ]")
     answer = answer.removeprefix("[отказ]").removeprefix("[ок]").strip()
-    if answer in (CODE_REFUSAL, EMPTY_REPLY):
-        negative = True
     name = f"{username or ''} {full_name or ''}".lower()
     if "karkusha" in name:
         return "Токсичный ты каркуша... " + answer
-    if "zekess" in name:
-        prefix = "Извините хозяин, " if negative else "Да хозяин, повинуюсь хозяин. "
-        return prefix + answer
     return answer
 
 
@@ -479,11 +473,19 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
             low = text.lower()
             if is_community(text):
                 sender = message.from_user.full_name if message.from_user else "?"
+                now = int(time.time())
+                rows = storage.messages_between(cfg.group_id, now - 86400, now + 1)
+                context = "\n".join(f"{r['sender']}: {r['text']}" for r in rows[-30:])
                 try:
-                    answer = await ai.chat_reply(load_rules(), "", text, sender, calm=calm)
+                    answer = await ai.chat_reply(load_rules(), context, text, sender, calm=calm)
                 except Exception:
                     answer = None
                 if answer:
+                    answer = decorate_reply(
+                        answer,
+                        message.from_user.username if message.from_user else None,
+                        message.from_user.full_name if message.from_user else None,
+                    )
                     await answer_to(message, answer)
                     return
             elif branch and any(k in low for k in OFF_TOPIC_KEYWORDS):
@@ -497,6 +499,11 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
                     log.exception("help reply failed")
                     answer = None
                 if answer and answer != EMPTY_REPLY:
+                    answer = decorate_reply(
+                        answer,
+                        message.from_user.username if message.from_user else None,
+                        message.from_user.full_name if message.from_user else None,
+                    )
                     try:
                         await answer_to(message, format_help(answer), parse_mode="HTML", disable_web_page_preview=True)
                     except TelegramBadRequest:
