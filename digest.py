@@ -1,5 +1,6 @@
 import asyncio
 import html
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -10,6 +11,14 @@ MAX_MESSAGE_CHARS = 3900
 MAX_IMAGES_PER_TOPIC = 8
 DAY_SECONDS = 86400
 PHOTO_STUB = "Там прикреплено фото, но я пока еще глупый и слепой, так что смотрите сами."
+_TME_LINK = r"https://t\.me/c/\d+(?:/\d+)*"
+
+
+def _linkify(text: str) -> str:
+    text = re.sub(r"\[\[([^\]|]+)\|(" + _TME_LINK + r")\]\]", r'<a href="\2">\1</a>', text)
+    text = re.sub(r"ссылка:\s*(" + _TME_LINK + r")", r'<a href="\1">пост</a>', text)
+    text = re.sub(r'(?<!href=")(' + _TME_LINK + r")", r'<a href="\1">пост</a>', text)
+    return text
 
 
 def _message_link(group_id, thread_id, message_id):
@@ -85,7 +94,7 @@ async def build_digest(storage, group_id, ai, bot=None, now_ts=None, tz_offset_h
             summary = summary[:MAX_SUMMARY_CHARS] + "…"
         if had_photos and not vision_ok:
             summary += "\n" + PHOTO_STUB
-        return f"<b>{html.escape(name)}</b>\n{html.escape(summary)}"
+        return f"<b>{html.escape(name)}</b>\n{_linkify(html.escape(summary))}"
 
     sections = await asyncio.gather(*(section(t, m) for t, m in topics.items()))
 

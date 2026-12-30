@@ -146,5 +146,30 @@ class DigestTest(unittest.TestCase):
         self.assertIn("https://t.me/c/123/2/1", ai.calls[0][1])
 
 
+    def test_links_formatted_as_anchors(self):
+        class LinkAI:
+            async def summarize(self, topic_name, block, images=()):
+                return "Максим купил кокпит (https://t.me/c/123/2/1), ссылка: https://t.me/c/123/2/1"
+
+        self.save(1, self.now - 60, thread_id=2, text="купил кокпит")
+        parts = asyncio.run(build_digest(self.storage, GROUP, LinkAI(), now_ts=self.now))
+        joined = "\n".join(parts)
+        self.assertIn('<a href="https://t.me/c/123/2/1">пост</a>', joined)
+        self.assertNotIn("ссылка: https://", joined)
+        self.assertEqual(joined.count("https://t.me/c/"), joined.count('href="https://t.me/c/'))
+
+
+    def test_event_text_as_anchor(self):
+        class MarkerAI:
+            async def summarize(self, topic_name, block, images=()):
+                return "[[Максим купил кокпит|https://t.me/c/123/2/1]] — обсуждали настройки"
+
+        self.save(1, self.now - 60, thread_id=2, text="купил кокпит")
+        parts = asyncio.run(build_digest(self.storage, GROUP, MarkerAI(), now_ts=self.now))
+        joined = "\n".join(parts)
+        self.assertIn('<a href="https://t.me/c/123/2/1">Максим купил кокпит</a>', joined)
+        self.assertNotIn("[[", joined)
+
+
 if __name__ == "__main__":
     unittest.main()
