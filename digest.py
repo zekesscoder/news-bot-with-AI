@@ -5,6 +5,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 
+from ai import LIMIT_MESSAGE
+
 MAX_TOPIC_CHARS = 24000
 MAX_SUMMARY_CHARS = 3500
 MAX_MESSAGE_CHARS = 3900
@@ -83,13 +85,17 @@ async def build_digest(storage, group_id, ai, bot=None, now_ts=None, tz_offset_h
             try:
                 summary = await ai.summarize(name, block, images)
                 vision_ok = True
-            except Exception:
-                summary = None
+            except Exception as exc:
+                if "per-day" in str(exc):
+                    summary = "(AI недоступен: дневной лимит провайдера)"
         if summary is None:
             try:
                 summary = await ai.summarize(name, block)
             except Exception as exc:
-                summary = f"(AI недоступен: {exc})"
+                if "per-day" in str(exc):
+                    summary = "(AI недоступен: дневной лимит провайдера)"
+                else:
+                    summary = f"(AI недоступен: {str(exc)[:120]})"
         if len(summary) > MAX_SUMMARY_CHARS:
             summary = summary[:MAX_SUMMARY_CHARS] + "…"
         if had_photos and not vision_ok:
@@ -97,6 +103,12 @@ async def build_digest(storage, group_id, ai, bot=None, now_ts=None, tz_offset_h
         return f"<b>{html.escape(name)}</b>\n{_linkify(html.escape(summary))}"
 
     sections = await asyncio.gather(*(section(t, m) for t, m in topics.items()))
+    if all("(AI недоступен" in s for s in sections):
+        if all("дневной лимит" in s for s in sections):
+            note = LIMIT_MESSAGE
+        else:
+            note = "AI недоступен — саммари не собрались (сбой провайдера). Попробуй /digest позже."
+        return [f"<b>Дайджест за сутки</b> ({stamp})\n\n{note}"]
 
     header = f"<b>Дайджест за сутки</b> ({stamp})"
     parts = []

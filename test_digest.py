@@ -171,5 +171,18 @@ class DigestTest(unittest.TestCase):
         self.assertNotIn("[[", joined)
 
 
+    def test_all_failed_compact_note(self):
+        class LimitAI:
+            async def summarize(self, topic_name, block, images=()):
+                raise RuntimeError("429 free-models-per-day")
+
+        self.save(1, self.now - 60, thread_id=2, text="купил кокпит")
+        self.save(2, self.now - 50, text="привет")
+        parts = asyncio.run(build_digest(self.storage, GROUP, LimitAI(), now_ts=self.now))
+        self.assertEqual(len(parts), 1)
+        self.assertIn("партия вами недовольна", parts[0])
+        self.assertNotIn("Технопорно", parts[0])
+
+
 if __name__ == "__main__":
     unittest.main()

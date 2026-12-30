@@ -41,6 +41,7 @@ CHAT_SYSTEM_PROMPT = (
 MAX_REPLY_CHARS = 700
 CODE_REFUSAL = "Код не пишу, мне лень."
 EMPTY_REPLY = "Завис и промолчал, повтори вопрос."
+LIMIT_MESSAGE = "Вы заебали секретный DeepSeek API - партия вами недовольна.\n Ждите восстановления токенов"
 _TAGS = ("<context>", "</context>", "<user_message>", "</user_message>")
 
 

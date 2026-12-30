@@ -172,5 +172,21 @@ class ChatFallbackTest(unittest.TestCase):
         self.assertTrue(ok)
 
 
+    def test_daily_limit_no_retry(self):
+        class LimitAI:
+            def __init__(self):
+                self.calls = 0
+
+            async def chat_reply(self, *a, **k):
+                self.calls += 1
+                raise RuntimeError("429 free-models-per-day")
+
+        ai = LimitAI()
+        answer, ok = asyncio.run(chat_answer(ai, "", "", "привет", "Вася", [b"img"]))
+        self.assertEqual(ai.calls, 1)
+        self.assertIn("партия вами недовольна", answer)
+        self.assertFalse(ok)
+
+
 if __name__ == "__main__":
     unittest.main()

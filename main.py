@@ -11,7 +11,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import Message
 
-from ai import AI, CODE_REFUSAL, EMPTY_REPLY
+from ai import AI, CODE_REFUSAL, EMPTY_REPLY, LIMIT_MESSAGE
 from config import Config, load_config, load_rules
 from digest import PHOTO_STUB, build_digest
 from storage import Storage
@@ -68,14 +68,18 @@ async def chat_answer(ai: AI, rules: str, context: str, text: str, sender: str, 
         try:
             answer = await ai.chat_reply(rules, context, text, sender, images)
             vision_ok = True
-        except Exception:
-            log.exception("chat reply with images failed")
+        except Exception as exc:
+            if "per-day" in str(exc):
+                answer = LIMIT_MESSAGE
     if answer is None:
         try:
             answer = await ai.chat_reply(rules, context, text, sender)
-        except Exception:
-            log.exception("chat reply failed")
-            answer = "AI недоступен, попробуй позже."
+        except Exception as exc:
+            if "per-day" in str(exc):
+                answer = LIMIT_MESSAGE
+            else:
+                log.exception("chat reply failed")
+                answer = "AI недоступен, попробуй позже."
     return answer, vision_ok
 
 
