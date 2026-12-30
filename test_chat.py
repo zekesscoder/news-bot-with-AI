@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import tempfile
@@ -9,7 +10,7 @@ from aiogram.types import MessageEntity, User
 
 from ai import CODE_REFUSAL
 from config import load_rules
-from main import _is_addressed, _thread_context, decorate_reply, seed_topics
+from main import _is_addressed, _thread_context, chat_answer, decorate_reply, seed_topics
 from storage import Storage
 
 BOT_ID = 777
@@ -138,6 +139,37 @@ class PersonaTest(unittest.TestCase):
 
     def test_plain_user_marker_stripped(self):
         self.assertEqual(decorate_reply("[ок] привет", "someone", None), "привет")
+
+
+class ChatFallbackTest(unittest.TestCase):
+    def test_vision_fail_text_fallback(self):
+        class NoVisionAI:
+            async def chat_reply(self, rules, context, text, sender, images=()):
+                if images:
+                    raise RuntimeError("503")
+                return "текстовый ответ"
+
+        answer, ok = asyncio.run(chat_answer(NoVisionAI(), "", "", "привет", "Вася", [b"img"]))
+        self.assertEqual(answer, "текстовый ответ")
+        self.assertFalse(ok)
+
+    def test_total_fail(self):
+        class BrokenAI:
+            async def chat_reply(self, *a, **k):
+                raise RuntimeError("нет связи")
+
+        answer, ok = asyncio.run(chat_answer(BrokenAI(), "", "", "привет", "Вася", [b"img"]))
+        self.assertIn("AI недоступен", answer)
+        self.assertFalse(ok)
+
+    def test_vision_ok(self):
+        class OkAI:
+            async def chat_reply(self, rules, context, text, sender, images=()):
+                return "вижу фото"
+
+        answer, ok = asyncio.run(chat_answer(OkAI(), "", "", "привет", "Вася", [b"img"]))
+        self.assertEqual(answer, "вижу фото")
+        self.assertTrue(ok)
 
 
 if __name__ == "__main__":

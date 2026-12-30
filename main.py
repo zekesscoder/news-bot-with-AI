@@ -13,7 +13,7 @@ from aiogram.types import Message
 
 from ai import AI, CODE_REFUSAL, EMPTY_REPLY
 from config import Config, load_config, load_rules
-from digest import build_digest
+from digest import PHOTO_STUB, build_digest
 from storage import Storage
 from triggers import load_triggers, match_trigger
 
@@ -59,6 +59,24 @@ def decorate_reply(answer: str, username: str | None, full_name: str | None) -> 
         prefix = "Извините хозяин, " if negative else "Да хозяин, повинуюсь хозяин. "
         return prefix + answer
     return answer
+
+
+async def chat_answer(ai: AI, rules: str, context: str, text: str, sender: str, images):
+    vision_ok = False
+    answer = None
+    if images:
+        try:
+            answer = await ai.chat_reply(rules, context, text, sender, images)
+            vision_ok = True
+        except Exception:
+            log.exception("chat reply with images failed")
+    if answer is None:
+        try:
+            answer = await ai.chat_reply(rules, context, text, sender)
+        except Exception:
+            log.exception("chat reply failed")
+            answer = "AI недоступен, попробуй позже."
+    return answer, vision_ok
 
 
 async def send_digest(bot: Bot, cfg: Config, storage: Storage, ai: AI):
@@ -141,20 +159,23 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
             who = reply.from_user.full_name if reply.from_user else "?"
             context = f"{context}\n{who}: {reply.text}".strip()
         images = []
+        file_id = None
         if message.photo:
+            file_id = message.photo[-1].file_id
+        elif message.document and (message.document.mime_type or "").startswith("image/"):
+            file_id = message.document.file_id
+        if file_id:
             buf = BytesIO()
             try:
-                await bot.download(message.photo[-1].file_id, destination=buf)
+                await bot.download(file_id, destination=buf)
                 images.append(buf.getvalue())
             except Exception:
                 log.exception("photo download failed")
-        try:
-            answer = await ai.chat_reply(
-                load_rules(), context, message.text or message.caption or "", sender, images
-            )
-        except Exception:
-            log.exception("chat reply failed")
-            answer = "AI недоступен, попробуй позже."
+        answer, vision_ok = await chat_answer(
+            ai, load_rules(), context, message.text or message.caption or "", sender, images
+        )
+        if file_id and not vision_ok:
+            answer += "\n" + PHOTO_STUB
         answer = decorate_reply(
             answer,
             message.from_user.username if message.from_user else None,
