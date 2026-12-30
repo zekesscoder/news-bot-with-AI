@@ -7,8 +7,9 @@ from types import SimpleNamespace
 
 from aiogram.types import MessageEntity, User
 
+from ai import CODE_REFUSAL
 from config import load_rules
-from main import _is_addressed, _thread_context, seed_topics
+from main import _is_addressed, _thread_context, decorate_reply, seed_topics
 from storage import Storage
 
 BOT_ID = 777
@@ -117,6 +118,26 @@ class SeedTopicsTest(unittest.TestCase):
             seed_topics(storage, GROUP, os.path.join(tmp, "nope.json"))
             self.assertIsNone(storage.topic_name(GROUP, 2))
             storage.close()
+
+
+class PersonaTest(unittest.TestCase):
+    def test_karkusha_prefix(self):
+        self.assertEqual(decorate_reply("[ок] привет", "karkusha", None), "Токсичный ты каркуша... привет")
+
+    def test_zekess_positive(self):
+        self.assertEqual(
+            decorate_reply("[ок] совет", None, "Максим (Zekess)"),
+            "Да хозяин, повинуюсь хозяин. совет",
+        )
+
+    def test_zekess_refusal(self):
+        self.assertEqual(decorate_reply("[отказ] не буду", "zekess", None), "Извините хозяин, не буду")
+
+    def test_zekess_canned_refusal(self):
+        self.assertTrue(decorate_reply(CODE_REFUSAL, "zekess", None).startswith("Извините хозяин"))
+
+    def test_plain_user_marker_stripped(self):
+        self.assertEqual(decorate_reply("[ок] привет", "someone", None), "привет")
 
 
 if __name__ == "__main__":

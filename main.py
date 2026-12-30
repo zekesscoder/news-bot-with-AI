@@ -11,7 +11,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import Message
 
-from ai import AI
+from ai import AI, CODE_REFUSAL, EMPTY_REPLY
 from config import Config, load_config, load_rules
 from digest import build_digest
 from storage import Storage
@@ -45,6 +45,20 @@ class RateLimiter:
         self.last[user_id] = now
         self.count += 1
         return True
+
+
+def decorate_reply(answer: str, username: str | None, full_name: str | None) -> str:
+    negative = answer.startswith("[отказ]")
+    answer = answer.removeprefix("[отказ]").removeprefix("[ок]").strip()
+    if answer in (CODE_REFUSAL, EMPTY_REPLY):
+        negative = True
+    name = f"{username or ''} {full_name or ''}".lower()
+    if "karkusha" in name:
+        return "Токсичный ты каркуша... " + answer
+    if "zekess" in name:
+        prefix = "Извините хозяин, " if negative else "Да хозяин, повинуюсь хозяин. "
+        return prefix + answer
+    return answer
 
 
 async def send_digest(bot: Bot, cfg: Config, storage: Storage, ai: AI):
@@ -141,6 +155,11 @@ def make_router(cfg: Config, storage: Storage, ai: AI, bot: Bot, bot_id: int, bo
         except Exception:
             log.exception("chat reply failed")
             answer = "AI недоступен, попробуй позже."
+        answer = decorate_reply(
+            answer,
+            message.from_user.username if message.from_user else None,
+            message.from_user.full_name if message.from_user else None,
+        )
         await message.answer(answer)
 
     @router.message(Command("start", "help"))
