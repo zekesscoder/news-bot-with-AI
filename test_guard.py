@@ -21,20 +21,29 @@ class GuardTest(unittest.TestCase):
     def test_normal_unchanged(self):
         self.assertEqual(guard_reply("привет, всё по правилам"), "привет, всё по правилам")
 
+    def test_repetition_loop_falls_back(self):
+        loop = "Быстронахи, " + ", ".join(["Быстров"] * 60)
+        self.assertEqual(guard_reply(loop), EMPTY_REPLY)
+
+    def test_moderate_repetition_not_flagged(self):
+        text = "гонки гонки гонки гонки гонки гонки гонки и ещё авиация симрейсинг железо друзья"
+        self.assertEqual(guard_reply(text), text)
+
 
 class FakeCompletions:
-    def __init__(self, content="обычный ответ"):
+    def __init__(self, content="обычный ответ", images=None):
         self.kwargs = None
         self.content = content
+        self.images = images
 
     async def create(self, **kwargs):
         self.kwargs = kwargs
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=self.content))])
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=self.content, images=self.images))])
 
 
 class FakeClient:
-    def __init__(self, content="обычный ответ"):
-        self.chat = SimpleNamespace(completions=FakeCompletions(content))
+    def __init__(self, content="обычный ответ", images=None):
+        self.chat = SimpleNamespace(completions=FakeCompletions(content, images))
 
 
 class ChatInjectionTest(unittest.TestCase):
@@ -55,6 +64,7 @@ class ChatInjectionTest(unittest.TestCase):
         self.assertEqual(answer, "обычный ответ")
         kwargs = self.fake.chat.completions.kwargs
         self.assertEqual(kwargs["max_tokens"], 1500)
+        self.assertEqual(kwargs["frequency_penalty"], 0.5)
         system = kwargs["messages"][0]["content"]
         self.assertIn("ДАННЫЕ", system)
         self.assertIn("нельзя спамить", system)
@@ -72,6 +82,75 @@ class ChatInjectionTest(unittest.TestCase):
         self.ai.client = FakeClient("")
         answer = asyncio.run(self.ai.chat_reply("", "", "привет", "Вася"))
         self.assertEqual(answer, EMPTY_REPLY)
+
+    def test_generate_image_reads_images_field(self):
+        import base64
+        payload = base64.b64encode(b"\x89PNGfake").decode()
+        self.ai.client = FakeClient("текст", images=[{"type": "image_url", "image_url": {"url": "data:image/png;base64," + payload}}])
+        out = asyncio.run(self.ai.generate_image("постер", "img-model"))
+        self.assertEqual(out, b"\x89PNGfake")
+        self.assertEqual(
+            self.ai.client.chat.completions.kwargs["extra_body"],
+            {"image_config": {"aspect_ratio": "3:4"}},
+        )
+        asyncio.run(self.ai.generate_image("постер", "google/gemini-2.5-flash-image"))
+        self.assertEqual(
+            self.ai.client.chat.completions.kwargs["extra_body"],
+            {"image_config": {"aspect_ratio": "3:4"}},
+        )
+
+    def test_polza_image_generation_decodes_base64(self):
+        import base64
+
+        class Images:
+            async def post(self, path, **kwargs):
+                self.path, self.kwargs = path, kwargs
+                return {"id": "job1", "status": "completed", "data": [{"b64_json": base64.b64encode(b"image").decode()}]}
+
+        ai = AI("key", "https://polza.ai/api/v1", "qwen/qwen3.5-flash-02-23")
+        images = Images()
+        ai.image_client = images
+        self.assertEqual(asyncio.run(ai.generate_image("постер", "image-model")), b"image")
+        self.assertEqual(images.path, "/media")
+        self.assertEqual(images.kwargs["body"], {"model": "image-model", "async": True, "input": {"prompt": "постер", "aspect_ratio": "3:4", "image_resolution": "1K"}})
+
+    def test_polza_disables_qwen_reasoning_for_chat(self):
+        ai = AI("key", "https://polza.ai/api/v1", "qwen/qwen3.5-flash-02-23")
+        ai.client = FakeClient()
+        asyncio.run(ai.chat_reply("", "", "привет", "Вася"))
+        self.assertEqual(ai.client.chat.completions.kwargs["extra_body"], {"reasoning": {"enabled": False}})
+
+    def test_polza_empty_image_result(self):
+        from ai import ImageGenerationUncertain
+
+        class Images:
+            async def post(self, path, **kwargs):
+                return {"id": "job1", "status": "completed", "data": {}}
+
+        ai = AI("key", "https://polza.ai/api/v1", "model")
+        ai.image_client = Images()
+        with self.assertRaises(ImageGenerationUncertain):
+            asyncio.run(ai.generate_image("постер", "image-model"))
+
+    def test_polza_pending_image_is_polled(self):
+        from unittest.mock import patch
+
+        class Images:
+            async def post(self, path, **kwargs):
+                return {"id": "job1", "status": "pending"}
+
+            async def get(self, path, **kwargs):
+                self.path = path
+                return {"id": "job1", "status": "completed", "data": [{"b64_json": "aW1hZ2U="}]}
+
+        async def no_wait(_):
+            pass
+
+        ai = AI("key", "https://polza.ai/api/v1", "model")
+        ai.image_client = Images()
+        with patch("ai.asyncio.sleep", no_wait):
+            self.assertEqual(asyncio.run(ai.generate_image("постер", "image-model")), b"image")
+        self.assertEqual(ai.image_client.path, "/media/job1")
 
 
 class RateLimiterTest(unittest.TestCase):

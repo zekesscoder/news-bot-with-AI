@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 from config import Config
 from digest import MAX_IMAGES_PER_TOPIC, MAX_MESSAGE_CHARS, build_digest, format_help
-from main import AIBudget, seed_topics, send_digest
+from main import AIBudget, POSTER_ASPECT, digest_image_prompt, female_mentions, seed_topics, send_digest
 from storage import Storage
 
 GROUP = -100123
@@ -18,6 +18,12 @@ class FakeAI:
     def __init__(self, summary_len=0):
         self.calls = []
         self.summary_len = summary_len
+        self.image = None
+        self.image_prompts = []
+        self.scene = ""
+
+    async def poster_scene(self, text, women=0):
+        return self.scene
 
     async def summarize(self, topic_name, block, images=()):
         self.calls.append((topic_name, block, list(images)))
@@ -27,6 +33,10 @@ class FakeAI:
 
     async def vision_summarize(self, topic_name, block, images):
         return await self.summarize(topic_name, block, images)
+
+    async def generate_image(self, prompt, model, aspect_ratio="3:4"):
+        self.image_prompts.append(prompt)
+        return self.image
 
 
 class FakeBot:
@@ -292,11 +302,15 @@ class SendDigestThreadTest(unittest.TestCase):
                 bot_self.pinned = []
                 bot_self.pin_kw = []
                 bot_self.unpinned = []
+                bot_self.photos = []
 
             async def send_message(bot_self, chat_id, text, **kw):
                 bot_self.sent.append((chat_id, kw.get("message_thread_id"), kw.get("disable_notification")))
                 bot_self.next_id += 1
                 return SimpleNamespace(message_id=bot_self.next_id)
+
+            async def send_photo(bot_self, chat_id, photo=None, caption=None, **kw):
+                bot_self.photos.append((chat_id, caption, kw.get("message_thread_id"), kw.get("disable_notification")))
 
             async def pin_chat_message(bot_self, chat_id, message_id, **kw):
                 bot_self.pinned.append(message_id)
@@ -339,12 +353,58 @@ class SendDigestThreadTest(unittest.TestCase):
         self.assertEqual(self.bot.pinned, [])
         self.assertEqual(self.bot.unpinned, [])
 
+    def test_digest_photo_contains_full_text(self):
+        ai = FakeAI()
+        ai.image = b"\x89PNGfake"
+        ai.scene = "dense huddle of racers holding price tags"
+        asyncio.run(send_digest(self.bot, self.make_cfg(home_thread_id=42), self.storage, ai))
+        self.assertEqual(len(self.bot.photos), 1)
+        self.assertFalse(self.bot.sent)
+        chat_id, caption, thread, silent = self.bot.photos[0]
+        self.assertEqual(chat_id, GROUP)
+        self.assertIsNone(thread)
+        self.assertTrue(silent)
+        self.assertIn("Дайджест за сутки", caption)
+        self.assertIn("БЫСТРОНАХИ", ai.image_prompts[0])
+        self.assertIn("dense huddle", ai.image_prompts[0])
+        self.assertIn(POSTER_ASPECT, ai.image_prompts[0])
+
     def test_skip_note_posts_to_home_thread(self):
         budget = AIBudget(1, 0, clock=lambda: 0)
         budget.spend()
         asyncio.run(send_digest(self.bot, self.make_cfg(home_thread_id=42), self.storage, FakeAI(), budget))
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(self.sent[0][1], 42)
+
+
+class PosterPromptTest(unittest.TestCase):
+    def test_poster_photorealism_and_service_style_are_separate(self):
+        from ai import POSTER_SCENE_SYSTEM_PROMPT
+        from main import SERVICE_IMAGE_STYLE
+
+        prompt = digest_image_prompt("- Новая видеокарта")
+        self.assertIn("PHOTOGRAPH FIRST, STYLIZED FILTER SECOND", prompt)
+        self.assertIn("realistic equipment and cars", prompt)
+        self.assertIn("NO cel-shading", prompt)
+        self.assertIn("photographic scene", POSTER_SCENE_SYSTEM_PROMPT)
+        self.assertIn("comic-vector", SERVICE_IMAGE_STYLE)
+        self.assertNotIn("PHOTOGRAPH FIRST", SERVICE_IMAGE_STYLE)
+
+    def test_default_all_men_and_diverse(self):
+        p = digest_image_prompt("- Новая видеокарта и сим-риг")
+        self.assertIn("All racers in the crowd are male", p)
+        self.assertIn("short, tall, skinny, fat, muscular", p)
+        self.assertIn("light and dark palettes", p)
+        self.assertNotIn("female", p)
+
+    def test_female_mentions_add_women(self):
+        p = digest_image_prompt("Карина и Настя спорят про руль")
+        self.assertIn("2 female racers", p)
+
+    def test_female_mentions_no_false_positive(self):
+        self.assertEqual(female_mentions("новая видеокарта и быстрая трасса"), 0)
+        self.assertEqual(female_mentions("срач про Таркова и оптимизацию"), 0)
+
 
 
 if __name__ == "__main__":

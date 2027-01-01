@@ -14,7 +14,7 @@ from ai import parse_score_reply
 from config import Config
 from config import set_env_value as real_set_env_value
 from digest import build_cache, split_text
-from main import AIBudget, BACKGROUND_COOLDOWN, PRIVATE_MENU_TEXT, mail_parts, make_router, morning_report, pick_background, run_summary_pass
+from main import AIBudget, BACKGROUND_COOLDOWN, PRIVATE_MENU_TEXT, fits_caption, mail_parts, make_router, morning_report, pick_background, post_report, run_summary_pass
 from storage import Storage
 
 GROUP = -100123
@@ -23,11 +23,21 @@ USERNAME = "test_menu_bot"
 
 
 class FakeAI:
+    async def poster_scene(self, text, women=0):
+        return ""
+
+    async def generate_image(self, prompt, model, aspect_ratio="4:3"):
+        return None
+
     async def summarize(self, *a, **k):
         return "тестовое саммари"
 
     async def score_and_summarize(self, name, block, threshold):
         return {1: 9}, "тестовое саммари"
+
+    async def brief_summary(self, notes, previous, limit):
+        self.brief_calls = getattr(self, "brief_calls", []) + [(notes, previous)]
+        return notes
 
     async def chat_reply(self, rules, context, text, sender, images=(), background="", calm=False):
         self.last_background = background
@@ -228,8 +238,14 @@ class MailPartsTest(unittest.TestCase):
                     raise TelegramForbiddenError(None, "bot was blocked by the user")
                 bot_self.sent.append((chat_id, text))
 
+            async def send_photo(bot_self, chat_id, photo=None, caption=None, **kw):
+                if chat_id == 2:
+                    raise TelegramForbiddenError(None, "bot was blocked by the user")
+                bot_self.photos.append((chat_id, caption))
+
         self.bot = Bot()
         self.bot.sent = self.sent
+        self.bot.photos = []
 
     def tearDown(self):
         self.storage.close()
@@ -241,6 +257,15 @@ class MailPartsTest(unittest.TestCase):
         asyncio.run(mail_parts(self.bot, self.storage, ["часть 1", "часть 2"]))
         self.assertEqual(self.sent, [(1, "часть 1"), (1, "часть 2")])
         self.assertEqual(self.storage.subscriber_ids(), [1])
+
+    def test_mail_with_image_photo_then_full_text(self):
+        self.storage.subscribe(1)
+        asyncio.run(mail_parts(self.bot, self.storage, ["часть 1", "часть 2"], image=b"\x89PNGfake"))
+        self.assertEqual(len(self.bot.photos), 1)
+        self.assertEqual(self.sent, [(1, "часть 1"), (1, "часть 2")])
+        chat_id, caption = self.bot.photos[0]
+        self.assertEqual(chat_id, 1)
+        self.assertIn("описание", caption)
 
 
 class MorningReportTest(unittest.TestCase):
@@ -292,10 +317,53 @@ class PassTest(unittest.TestCase):
         self.assertEqual(row["importance"], 9)
         self.assertIsNotNone(self.storage.get_meta("last_pass_ts"))
 
-    def test_second_pass_empty(self):
+    def test_recent_summary_is_updated(self):
+        ai = FakeAI()
+        asyncio.run(run_summary_pass(make_cfg(), self.storage, ai))
+        self.storage.set_meta("last_pass_ts", int(time.time()) - 3600)
+        self.storage.save_message(GROUP, 50, None, int(time.time()) - 5, "Петя", "свежая новость")
+        asyncio.run(run_summary_pass(make_cfg(), self.storage, ai))
+        self.assertIn("тестовое саммари", ai.brief_calls[-1][1])
+
+    def test_old_summary_is_not_reused(self):
+        ai = FakeAI()
+        asyncio.run(run_summary_pass(make_cfg(), self.storage, ai))
+        self.storage.set_meta("last_pass_ts", int(time.time()) - 5 * 3600)
+        self.storage.save_message(GROUP, 50, None, int(time.time()) - 5, "Петя", "свежая новость")
+        asyncio.run(run_summary_pass(make_cfg(), self.storage, ai))
+        self.assertEqual(ai.brief_calls[-1][1], "")
+
+    def test_summary_fits_limit(self):
+        class VerboseAI(FakeAI):
+            async def brief_summary(self, notes, previous, limit):
+                return "\n".join(f"Ветка {i} — " + "слово " * 60 for i in range(30))
+
+        text = asyncio.run(run_summary_pass(make_cfg(), self.storage, VerboseAI()))
+        self.assertTrue(fits_caption(text))
+
+    def test_summary_photo_and_text_in_one_message(self):
+        photos, messages = [], []
+
+        class Bot:
+            async def send_photo(self, chat_id, photo=None, caption=None, **kw):
+                photos.append((chat_id, caption))
+
+            async def send_message(self, chat_id, text, **kw):
+                messages.append(text)
+
+        async def fake_image(*args):
+            return b"\x89PNGfake"
+
+        self.storage.subscribe(1)
+        with patch("main.build_topic_image", fake_image):
+            asyncio.run(post_report(Bot(), make_cfg(), self.storage, "<b>саммари</b>", FakeAI()))
+        self.assertEqual(photos, [(GROUP, "<b>саммари</b>")])
+        self.assertEqual(messages, ["<b>саммари</b>"])
+
+    def test_second_pass_keeps_day_window(self):
         asyncio.run(run_summary_pass(make_cfg(), self.storage, FakeAI()))
         text = asyncio.run(run_summary_pass(make_cfg(), self.storage, FakeAI()))
-        self.assertIn("Важного ничего не случилось", text)
+        self.assertIn("тестовое саммари", text)
 
     def test_ai_failure_fallback_scores(self):
         class BrokenAI:
@@ -320,6 +388,11 @@ class PassTest(unittest.TestCase):
         scores, summary = parse_score_reply('Вот JSON: {"scores": {"2": 7}, "summary": "t"} hope it helps')
         self.assertEqual(scores, {2: 7})
         self.assertEqual(summary, "t")
+
+    def test_parse_score_reply_skips_placeholder_keys(self):
+        scores, summary = parse_score_reply('{"scores": {"id": 7, "5": 6}, "summary": "s"}')
+        self.assertEqual(scores, {5: 6})
+        self.assertEqual(summary, "s")
 
 
 class SettingsTest(unittest.TestCase):
@@ -397,7 +470,7 @@ class SettingsTest(unittest.TestCase):
         asyncio.run(self.set_cb(self.make_query("set:CACHE_MIN_IMPORTANCE")))
         asyncio.run(self.private_cb(self.make_message("99")))
         self.assertIn("Не подошло", self.answers[-1])
-        self.assertEqual(self.cfg.cache_min_importance, 5)
+        self.assertEqual(self.cfg.cache_min_importance, 8)
         asyncio.run(self.private_cb(self.make_message("7")))
         self.assertEqual(self.cfg.cache_min_importance, 7)
 
@@ -406,7 +479,7 @@ class SettingsTest(unittest.TestCase):
         path = os.path.join(self.tmp.name, "cache.txt")
         with patch("main.CACHE_PATH", path):
             asyncio.run(cb(self.make_message("/summary")))
-        self.assertIn("Саммари обновлено", self.answers[-1])
+        self.assertEqual(self.answers, ["Пересобираю саммари…"])
         with open(path, encoding="utf-8") as f:
             self.assertIn("саммари нейронки", f.read())
         self.assertTrue(self.sent)
@@ -486,6 +559,76 @@ class UserNoteTest(unittest.TestCase):
         self.assertEqual(pick_background(self.storage, 1, "vasya", last, 1000.0), "боится клоунов")
         self.assertEqual(pick_background(self.storage, 1, "vasya", last, 1001.0), "")
         self.assertEqual(pick_background(self.storage, 1, "vasya", last, 1000.0 + BACKGROUND_COOLDOWN), "боится клоунов")
+
+
+class SayPhraseTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.storage = Storage(os.path.join(self.tmp.name, "t.db"))
+        self.sent = []
+        self.answers = []
+
+        class Bot:
+            async def send_message(bot_self, chat_id, text, **kw):
+                bot_self.sent.append((chat_id, text, kw))
+
+        self.bot = Bot()
+        self.bot.sent = self.sent
+        self.cfg = Config(
+            tg_token="x", group_id=-1001234567890, ai_api_key="", ai_base_url="", ai_model="",
+            digest_hour=18, tz_offset_hours=3, home_thread_id=2,
+        )
+        router = make_router(self.cfg, self.storage, FakeAI(), self.bot, BOT_ID, USERNAME)
+        self.private_cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "on_private")
+        self.say_cb = next(h.callback for h in router.callback_query.handlers if h.callback.__name__ == "cb_say")
+
+    def tearDown(self):
+        self.storage.close()
+        self.tmp.cleanup()
+
+    def make_query(self, username="Zekesss"):
+        async def answer(t=None, **kw):
+            self.answers.append(t)
+
+        async def msg_answer(t, **kw):
+            self.answers.append(t)
+
+        return SimpleNamespace(
+            from_user=SimpleNamespace(id=1, username=username),
+            answer=answer, message=SimpleNamespace(answer=msg_answer),
+        )
+
+    def make_private(self, text):
+        async def answer(t, **kw):
+            self.answers.append(t)
+
+        return SimpleNamespace(
+            text=text, from_user=SimpleNamespace(id=1, username="Zekesss", is_bot=False),
+            chat=SimpleNamespace(id=1, type="private"), answer=answer,
+        )
+
+    def test_parse_link(self):
+        from main import parse_message_link
+        self.assertEqual(parse_message_link("https://t.me/c/1234567890/42/7", -1001234567890), 7)
+        self.assertEqual(parse_message_link("https://t.me/c/1234567890/7", -1001234567890), 7)
+        self.assertIsNone(parse_message_link("https://t.me/c/999/7", -1001234567890))
+        self.assertIsNone(parse_message_link("привет", -1001234567890))
+
+    def test_say_flow_posts_quote(self):
+        asyncio.run(self.say_cb(self.make_query()))
+        asyncio.run(self.private_cb(self.make_private("https://t.me/c/1234567890/42/7")))
+        asyncio.run(self.private_cb(self.make_private("тест фраза")))
+        self.assertEqual(len(self.sent), 1)
+        chat, text, kw = self.sent[0]
+        self.assertEqual(chat, -1001234567890)
+        self.assertEqual(text, "тест фраза")
+        self.assertEqual(kw.get("reply_to_message_id"), 7)
+        self.assertEqual(kw.get("message_thread_id"), 2)
+
+    def test_say_restricted_to_zekesss(self):
+        asyncio.run(self.say_cb(self.make_query(username="someone")))
+        asyncio.run(self.private_cb(self.make_private("https://t.me/c/1234567890/42/7")))
+        self.assertEqual(self.sent, [])
 
 
 if __name__ == "__main__":

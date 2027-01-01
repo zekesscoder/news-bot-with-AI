@@ -109,6 +109,13 @@ class Storage:
         ).fetchone()
         return row["name"] if row else None
 
+    def topics(self, chat_id):
+        rows = self.db.execute(
+            "SELECT thread_id, name FROM topics WHERE chat_id = ?",
+            (chat_id,),
+        ).fetchall()
+        return [(r["thread_id"], r["name"]) for r in rows]
+
     def messages_between(self, chat_id, start_ts, end_ts):
         rows = self.db.execute(
             """SELECT message_id, thread_id, ts, sender, text, photo_file_id, reply_to_id FROM messages

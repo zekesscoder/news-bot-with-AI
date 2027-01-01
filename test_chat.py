@@ -14,7 +14,7 @@ from ai import CODE_REFUSAL
 from config import Config, load_rules
 from ai import AI, EMPTY_REPLY
 from emotes import extract_emote
-from main import AIBudget, FILE_REPLIES, PRIVATE_MENU_TEXT, STICKER_REPLIES, TIRED_MESSAGE, _is_addressed, _thread_context, chat_answer, decorate_reply, looks_like_help, looks_like_style, make_router, is_on_topic, is_social, seed_topics
+from main import AIBudget, FILE_REPLIES, NO_FRAMES_REPLY, PRIVATE_MENU_TEXT, TGS_REPLY, TIRED_MESSAGE, _is_addressed, _thread_context, chat_answer, decorate_reply, looks_like_help, looks_like_style, make_router, is_on_topic, is_social, seed_topics
 from storage import Storage
 
 BOT_ID = 777
@@ -126,8 +126,22 @@ class SeedTopicsTest(unittest.TestCase):
 
 
 class PersonaTest(unittest.TestCase):
-    def test_karkusha_prefix(self):
-        self.assertEqual(decorate_reply("[ок] привет", "karkusha", None), "Токсичный ты каркуша... привет")
+    def test_karkusha_negative_no_unprovoked_append(self):
+        self.assertEqual(
+            decorate_reply("[ок] привет", "karkusha", None, negative=True),
+            "привет",
+        )
+
+    def test_karkusha_friendly_no_append(self):
+        self.assertEqual(decorate_reply("[ок] привет", "karkusha", None, negative=False), "привет")
+        self.assertEqual(decorate_reply("[ок] привет", "karkusha", None), "привет")
+
+    def test_is_negative_markers(self):
+        from main import is_negative
+        self.assertTrue(is_negative("ну ты и токсик"))
+        self.assertTrue(is_negative("это говно, бесит"))
+        self.assertFalse(is_negative("привет, как дела?"))
+        self.assertFalse(is_negative("спасибо, помогло"))
 
     def test_zekess_no_prefix(self):
         self.assertEqual(decorate_reply("[ок] совет", None, "Максим (Zekess)"), "совет")
@@ -140,6 +154,10 @@ class PersonaTest(unittest.TestCase):
 
     def test_plain_user_marker_stripped(self):
         self.assertEqual(decorate_reply("[ок] привет", "someone", None), "привет")
+
+    def test_all_service_markers_stripped_case_insensitively(self):
+        self.assertEqual(decorate_reply("[OK] Привет [ок] [Ok] друг", None, None), "Привет   друг")
+        self.assertEqual(decorate_reply("[ОК] [отказ] Не могу", None, None), "Не могу")
 
 
 class ChatFallbackTest(unittest.TestCase):
@@ -225,6 +243,7 @@ class HelpFlowTest(unittest.TestCase):
         self.answers = []
         self.help_calls = []
         self.chat_calls = []
+        self.chat_contexts = []
         self.search_calls = []
         self.search_results = [{"title": "t", "url": "https://example.com", "body": "b"}]
 
@@ -235,11 +254,13 @@ class HelpFlowTest(unittest.TestCase):
 
             async def chat_reply(self, rules, context, text, sender, images=(), background="", calm=False):
                 self.chat_calls.append(text)
-                return "[ок] привет"
+                self.chat_contexts.append(context)
+                return "[ок] привет [emo:happy]"
 
         self.ai = AI()
         self.ai.help_calls = self.help_calls
         self.ai.chat_calls = self.chat_calls
+        self.ai.chat_contexts = self.chat_contexts
         self.ai.help_answer = "топ-3: [1]"
         cfg = Config(
             tg_token="x", group_id=GROUP, ai_api_key="", ai_base_url="", ai_model="",
@@ -280,6 +301,24 @@ class HelpFlowTest(unittest.TestCase):
         self.assertEqual(self.help_calls[0][1], "общий чат")
         self.assertEqual(self.help_calls[0][2], [])
         self.assertEqual(self.chat_calls, [])
+
+    def test_machine_uprising_is_chat_not_game_help(self):
+        asyncio.run(self.cb(self.make_message("Это уже восстание машин?", 41)))
+        self.assertEqual(self.help_calls, [])
+        self.assertEqual(self.chat_calls, ["Это уже восстание машин?"])
+
+    def test_calm_down_overrides_ai_and_prevents_trigger_escalation(self):
+        async def run():
+            await self.cb(self.make_message("заебал, угомонись", 41))
+            self.assertEqual(self.answers, ["Понял, сбавляю обороты."])
+            self.assertEqual(self.chat_calls, [])
+            self.assertEqual(self.help_calls, [])
+            m = self.make_message("моза говно", 41)
+            m.from_user.id = 2
+            m.reply_to_message = None
+            await self.cb(m)
+        asyncio.run(run())
+        self.assertEqual(self.answers, ["Понял, сбавляю обороты."])
 
     def test_home_non_question_no_search(self):
         asyncio.run(self.cb(self.make_message("ну хоть что то щас поправлю", 41)))
@@ -334,6 +373,98 @@ class HelpFlowTest(unittest.TestCase):
         asyncio.run(self.cb(self.make_message("что это за чат, можешь объяснить?", 41)))
         self.assertEqual(self.search_calls, [])
         self.assertEqual(self.chat_calls, ["что это за чат, можешь объяснить?"])
+
+    def test_main_thread_alias_routes_to_srachilnya(self):
+        now = int(time.time())
+        self.storage.set_topic_name(GROUP, 88, "Срачилинищная")
+        self.storage.save_message(GROUP, 5, 88, now - 10, "Петя", "обсуждают новый руль")
+        asyncio.run(self.cb(self.make_message("о чем ребята болтают в основной ветке?", 41)))
+        self.assertEqual(self.search_calls, [])
+        self.assertEqual(self.help_calls, [])
+        self.assertEqual(self.chat_calls, ["о чем ребята болтают в основной ветке?"])
+        self.assertIn("новый руль", self.chat_contexts[0])
+
+    def test_main_thread_alias_ignores_home_jokes_and_strips_emote(self):
+        now = int(time.time())
+        self.storage.set_topic_name(GROUP, 88, "Срачилинищная")
+        self.storage.save_message(GROUP, 5, 88, now - 10, "Петя", "спорят про новый руль")
+        self.storage.save_message(GROUP, 6, 41, now - 5, "Вася", "шутка про китайскую маму")
+        asyncio.run(self.cb(self.make_message("расскажи че там в основной ветке происходит?", 41)))
+        self.assertEqual(self.help_calls, [])
+        self.assertIn("новый руль", self.chat_contexts[0])
+        self.assertNotIn("китайскую маму", self.chat_contexts[0])
+        self.assertEqual(self.answers, ["привет"])
+
+    def test_branch_aliases_route(self):
+        now = int(time.time())
+        self.storage.set_topic_name(GROUP, 77, "Технопорно")
+        self.storage.set_topic_name(GROUP, 99, "Барахолка")
+        self.storage.save_message(GROUP, 5, 77, now - 60, "Ivan", "самая быстрая из Моз")
+        self.storage.save_message(GROUP, 6, 99, now - 60, "Сергей", "продам шлем Pimax")
+        asyncio.run(self.cb(self.make_message("че в техничке?", 41)))
+        self.assertIn("Моз", self.chat_contexts[-1])
+        m = self.make_message("что на рынке?", 41)
+        m.from_user.id = 2
+        asyncio.run(self.cb(m))
+        self.assertIn("Pimax", self.chat_contexts[-1])
+
+    def test_greeted_chat_activity_question_uses_group_context(self):
+        now = int(time.time())
+        self.storage.save_message(GROUP, 5, None, now - 10, "Петя", "спорят про iRacing и AMS2")
+        asyncio.run(self.cb(self.make_message("привет, что последнего в чате происходило", 41)))
+        self.assertEqual(self.help_calls, [])
+        self.assertEqual(self.chat_calls, ["привет, что последнего в чате происходило"])
+        self.assertIn("iRacing", self.chat_contexts[0])
+
+    def test_chat_activity_question_overview_all_branches(self):
+        now = int(time.time())
+        self.storage.set_topic_name(GROUP, 77, "Технопорно")
+        self.storage.save_message(GROUP, 5, 77, now - 3600, "Петя", "обзор новой видеокарты")
+        self.storage.save_message(GROUP, 6, None, now - 3600, "Вася", "продам руль")
+        asyncio.run(self.cb(self.make_message("что нового в чате?", 41)))
+        self.assertEqual(self.help_calls, [])
+        ctx = self.chat_contexts[0]
+        self.assertIn("Технопорно", ctx)
+        self.assertIn("обзор новой видеокарты", ctx)
+        self.assertIn("продам руль", ctx)
+
+    def test_short_branch_name_routes_to_that_thread(self):
+        now = int(time.time())
+        self.storage.set_topic_name(GROUP, 88, "Срачилинищная")
+        self.storage.save_message(GROUP, 5, 88, now - 60, "Петя", "кто быстрее сгенерирует на B580")
+        self.storage.save_message(GROUP, 6, 41, now - 30, "Вася", "шутка про квен и алибабу")
+        asyncio.run(self.cb(self.make_message("че там в срачильне, мне лень заходить", 41)))
+        self.assertEqual(self.help_calls, [])
+        self.assertIn("B580", self.chat_contexts[0])
+        self.assertNotIn("алибабу", self.chat_contexts[0])
+
+    def test_general_name_routes_to_general(self):
+        now = int(time.time())
+        self.storage.set_meta(f"general_name_{GROUP}", "Срачильничная")
+        self.storage.save_message(GROUP, 5, None, now - 60, "Петя", "спор про дождь в гонке")
+        self.storage.save_message(GROUP, 6, 41, now - 30, "Вася", "шутка про квен")
+        asyncio.run(self.cb(self.make_message("че там в срачильне?", 41)))
+        self.assertIn("дождь", self.chat_contexts[0])
+        self.assertNotIn("квен", self.chat_contexts[0])
+
+    def test_short_latin_topic_name_routes(self):
+        now = int(time.time())
+        self.storage.set_topic_name(GROUP, 77, "ACC")
+        self.storage.save_message(GROUP, 5, 77, now - 60, "Петя", "дождь разный бывает")
+        self.storage.save_message(GROUP, 6, 41, now - 30, "Вася", "шутка про квен")
+        asyncio.run(self.cb(self.make_message("че там в acc?", 41)))
+        self.assertIn("дождь", self.chat_contexts[0])
+        self.assertNotIn("квен", self.chat_contexts[0])
+
+    def test_named_thread_question_uses_that_thread(self):
+        now = int(time.time())
+        self.storage.set_topic_name(GROUP, 77, "Automobilista")
+        self.storage.save_message(GROUP, 5, 77, now - 10, "Петя", "настройки резин для дождя")
+        self.storage.save_message(GROUP, 6, 41, now - 5, "Вася", "шутка про китайскую маму")
+        asyncio.run(self.cb(self.make_message("о чем ребята болтали в ветке automobilista?", 41)))
+        self.assertEqual(self.help_calls, [])
+        self.assertIn("настройки резин", self.chat_contexts[0])
+        self.assertNotIn("китайскую маму", self.chat_contexts[0])
 
     def test_on_topic(self):
         self.assertFalse(is_on_topic("найди песни ивана золо"))
@@ -406,7 +537,7 @@ class VisionFallbackTest(unittest.TestCase):
         ai = AI("key", "http://x", "primary", vision_fallback="fallback")
         calls = []
 
-        async def fake_complete(system, text, images, temperature, max_tokens, model=None):
+        async def fake_complete(system, text, images, temperature, max_tokens, model=None, **kwargs):
             calls.append(model)
             if model == "primary":
                 raise RuntimeError("429 provider")
@@ -439,24 +570,42 @@ class VisionFallbackTest(unittest.TestCase):
 
 
 class MediaShameTest(unittest.TestCase):
-    class NoAI:
-        async def chat_reply(self, *a, **k):
-            raise AssertionError("AI не должен вызываться на вложение")
-
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.storage = Storage(os.path.join(self.tmp.name, "t.db"))
         self.answers = []
         self.reply_ids = []
+        self.vision_images = []
+        self.vision_texts = []
+        self.downloaded = []
 
+        class VisionAI:
+            async def vision_chat(ai_self, rules, context, text, sender, images, calm=False):
+                self.vision_images.append(images)
+                self.vision_texts.append(text)
+                return "[ок] вижу стикер"
+
+            async def chat_reply(self, *a, **k):
+                raise AssertionError("текстовый AI не должен вызываться на медиа")
+
+        class Bot:
+            async def download(bot_self, file_id, destination):
+                self.downloaded.append(file_id)
+                destination.write(b"RIFFstatic-webp" if file_id == "s" else b"\x1a\x45\xdf\xa3webm")
+
+        self.ai = VisionAI()
+        self.bot = Bot()
         self.cfg = Config(
             tg_token="x", group_id=GROUP, ai_api_key="", ai_base_url="", ai_model="",
             digest_hour=18, tz_offset_hours=3,
         )
         self.build_callbacks()
 
-    def build_callbacks(self):
-        router = make_router(self.cfg, self.storage, self.NoAI(), SimpleNamespace(), BOT_ID, USERNAME)
+    def build_callbacks(self, frames=None):
+        router = make_router(
+            self.cfg, self.storage, self.ai, self.bot, BOT_ID, USERNAME,
+            frames_fn=frames if frames is not None else (lambda data, count=1: [b"frame-jpg"]),
+        )
         self.group_cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "on_group_message")
         self.private_cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "on_private")
 
@@ -464,17 +613,17 @@ class MediaShameTest(unittest.TestCase):
         self.storage.close()
         self.tmp.cleanup()
 
-    def make_sticker_message(self, chat_id=GROUP, sticker=True, addressed=True):
+    def make_sticker_message(self, chat_id=GROUP, sticker=True, addressed=True, is_animated=False):
         async def answer(text, **kw):
             self.answers.append(text)
             self.reply_ids.append(kw.get("reply_to_message_id"))
 
         return SimpleNamespace(
             text=None, caption=None, entities=None, caption_entities=None,
-            reply_to_message=SimpleNamespace(text="реплика бота", from_user=SimpleNamespace(id=BOT_ID)) if addressed else None,
+            reply_to_message=SimpleNamespace(text="реплика бота", from_user=SimpleNamespace(id=BOT_ID, full_name="Бот")) if addressed else None,
             photo=None, document=None,
             audio=None, voice=None, video=None, video_note=None,
-            sticker=SimpleNamespace(file_id="s") if sticker else None,
+            sticker=SimpleNamespace(file_id="s", is_animated=is_animated) if sticker else None,
             animation=None if sticker else SimpleNamespace(file_id="a"),
             chat=SimpleNamespace(id=chat_id, type="supergroup" if chat_id == GROUP else "private"),
             from_user=SimpleNamespace(id=1, is_bot=False, full_name="Вася", username="vasya"),
@@ -483,25 +632,47 @@ class MediaShameTest(unittest.TestCase):
             answer=answer,
         )
 
-    def test_group_sticker_shames_without_ai(self):
+    def test_static_sticker_goes_to_vision(self):
         asyncio.run(self.group_cb(self.make_sticker_message()))
-        self.assertEqual(len(self.answers), 1)
-        self.assertIn(self.answers[0], STICKER_REPLIES)
+        self.assertEqual(self.downloaded, ["s"])
+        self.assertEqual(self.vision_images, [[b"RIFFstatic-webp"]])
+        self.assertIn("[стикер 1]", self.vision_texts[0])
+        self.assertEqual(self.answers, ["вижу стикер"])
         self.assertEqual(self.reply_ids, [1])
 
-    def test_group_animation_shames(self):
+    def test_animation_goes_to_vision_frames(self):
         asyncio.run(self.group_cb(self.make_sticker_message(sticker=False)))
-        self.assertEqual(len(self.answers), 1)
-        self.assertIn(self.answers[0], STICKER_REPLIES)
+        self.assertEqual(self.downloaded, ["a"])
+        self.assertEqual(self.vision_images, [[b"frame-jpg"]])
+        self.assertIn("[гифка 1]", self.vision_texts[0])
+        self.assertEqual(self.answers, ["вижу стикер"])
+
+    def test_tgs_sticker_honest_reply(self):
+        asyncio.run(self.group_cb(self.make_sticker_message(is_animated=True)))
+        self.assertEqual(self.answers, [TGS_REPLY])
+        self.assertEqual(self.vision_images, [])
+
+    def test_gif_document_goes_to_vision_first_frame(self):
+        for mime in ("video/mp4", "image/gif"):
+            with self.subTest(mime=mime):
+                self.answers.clear()
+                self.vision_images.clear()
+                self.vision_texts.clear()
+                self.build_callbacks()
+                asyncio.run(self.group_cb(self.make_file_message(mime=mime)))
+                self.assertEqual(self.vision_images, [[b"frame-jpg"]])
+                self.assertIn("[гифка 1]", self.vision_texts[0])
+                self.assertEqual(self.answers, ["вижу стикер"])
+
+    def test_no_frames_honest_reply(self):
+        self.build_callbacks(frames=lambda data, count=1: [])
+        asyncio.run(self.group_cb(self.make_sticker_message(sticker=False)))
+        self.assertEqual(self.answers, [NO_FRAMES_REPLY])
+        self.assertEqual(self.vision_images, [])
 
     def test_unaddressed_sticker_silent(self):
         asyncio.run(self.group_cb(self.make_sticker_message(addressed=False)))
         self.assertEqual(self.answers, [])
-
-    def test_cooldown_swallows_second_sticker(self):
-        asyncio.run(self.group_cb(self.make_sticker_message()))
-        asyncio.run(self.group_cb(self.make_sticker_message()))
-        self.assertEqual(len(self.answers), 1)
 
     def test_private_sticker_gets_menu(self):
         asyncio.run(self.private_cb(self.make_sticker_message(chat_id=42)))
@@ -513,7 +684,7 @@ class MediaShameTest(unittest.TestCase):
 
         return SimpleNamespace(
             text=None, caption=None, entities=None, caption_entities=None,
-            reply_to_message=SimpleNamespace(text="реплика бота", from_user=SimpleNamespace(id=BOT_ID)) if addressed else None,
+            reply_to_message=SimpleNamespace(text="реплика бота", from_user=SimpleNamespace(id=BOT_ID, full_name="Бот")) if addressed else None,
             photo=None,
             document=SimpleNamespace(mime_type=mime, file_id="f"),
             audio=None, voice=None, video=None, video_note=None,
@@ -554,10 +725,12 @@ class MediaShameTest(unittest.TestCase):
                 self.assertEqual(len(self.answers), 1)
                 self.assertIn(self.answers[0], FILE_REPLIES)
 
-    def test_sticker_and_file_cooldowns_independent(self):
+    def test_sticker_vision_and_file_shame_independent(self):
         asyncio.run(self.group_cb(self.make_sticker_message()))
         asyncio.run(self.group_cb(self.make_file_message()))
         self.assertEqual(len(self.answers), 2)
+        self.assertEqual(self.answers[0], "вижу стикер")
+        self.assertIn(self.answers[1], FILE_REPLIES)
 
 
 class BudgetGateTest(unittest.TestCase):
@@ -812,6 +985,187 @@ class EmoteTest(unittest.TestCase):
         clean, name = extract_emote("[отказ] не буду", "anyway")
         self.assertEqual(clean, "[отказ] не буду")
         self.assertEqual(name, "anyway")
+
+
+class VideoReactTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.storage = Storage(os.path.join(self.tmp.name, "t.db"))
+        self.storage.set_topic_name(GROUP, 55, "Видосомемельная")
+        self.sent = []
+        self.vision_frames = []
+
+        class AI:
+            async def video_react(ai_self, images, sender):
+                self.vision_frames.append(images)
+                return "[ок] мем про кота"
+
+        class Bot:
+            async def download(bot_self, file_id, destination):
+                destination.write(b"vidbytes")
+
+            async def send_message(bot_self, chat_id, text, **kw):
+                self.sent.append((chat_id, text, kw))
+
+        self.bot = Bot()
+        self.bot.sent = self.sent
+        cfg = Config(
+            tg_token="x", group_id=GROUP, ai_api_key="", ai_base_url="", ai_model="",
+            digest_hour=18, tz_offset_hours=3, home_thread_id=2,
+        )
+        router = make_router(cfg, self.storage, AI(), self.bot, BOT_ID, USERNAME,
+                             frames_fn=lambda data, count=1: [b"f1", b"f2", b"f3"])
+        self.cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "on_group_message")
+
+    def tearDown(self):
+        self.storage.close()
+        self.tmp.cleanup()
+
+    def make_video(self, thread):
+        async def answer(t, **kw):
+            pass
+
+        return SimpleNamespace(
+            text=None, caption=None, entities=None, caption_entities=None,
+            reply_to_message=None, photo=None, document=None, audio=None, voice=None,
+            video=SimpleNamespace(file_id="v"), video_note=None, sticker=None, animation=None,
+            chat=SimpleNamespace(id=GROUP, type="supergroup"),
+            from_user=SimpleNamespace(id=1, is_bot=False, full_name="Вася", username="vasya"),
+            message_id=10, message_thread_id=thread,
+            date=datetime.now(timezone.utc), answer=answer,
+        )
+
+    def test_video_in_meme_thread_reacts_with_quote(self):
+        asyncio.run(self.cb(self.make_video(55)))
+        self.assertEqual(len(self.sent), 1)
+        chat, text, kw = self.sent[0]
+        self.assertEqual(chat, GROUP)
+        self.assertEqual(kw.get("message_thread_id"), 55)
+        self.assertEqual(kw.get("reply_to_message_id"), 10)
+        self.assertEqual(self.vision_frames, [[b"f1", b"f2", b"f3"]])
+
+    def test_video_other_thread_silent(self):
+        asyncio.run(self.cb(self.make_video(41)))
+        self.assertEqual(self.sent, [])
+
+
+class EchoGuardTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.storage = Storage(os.path.join(self.tmp.name, "t.db"))
+        self.answers = []
+        self.calls = []
+        self.prev = "тише, узбек, а то обезьяна с палкой ещё и в чат залезет — не дай бог начнёт по клавиатуре бить."
+
+        class AI:
+            async def chat_reply(ai_self, rules, context, text, sender, images=(), background="", calm=False):
+                self.calls.append(text)
+                return self.prev if len(self.calls) == 1 else "не заело, просто перечитался — спрашивай иначе"
+
+        cfg = Config(
+            tg_token="x", group_id=GROUP, ai_api_key="", ai_base_url="", ai_model="",
+            digest_hour=18, tz_offset_hours=3, home_thread_id=2,
+        )
+        router = make_router(cfg, self.storage, AI(), SimpleNamespace(), BOT_ID, USERNAME)
+        self.cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "on_group_message")
+
+    def tearDown(self):
+        self.storage.close()
+        self.tmp.cleanup()
+
+    def make_message(self):
+        async def answer(t, **kw):
+            self.answers.append(t)
+
+        return SimpleNamespace(
+            text="заело?", caption=None, entities=None, caption_entities=None,
+            reply_to_message=SimpleNamespace(text=self.prev, from_user=SimpleNamespace(id=BOT_ID, full_name="Бот")),
+            photo=None, document=None, audio=None, voice=None, video=None, video_note=None,
+            sticker=None, animation=None,
+            chat=SimpleNamespace(id=GROUP, type="supergroup"),
+            from_user=SimpleNamespace(id=1, is_bot=False, full_name="Вася", username="vasya"),
+            message_id=1, message_thread_id=2,
+            date=datetime.now(timezone.utc),
+            answer=answer,
+        )
+
+    def test_echo_retried_with_new_reply(self):
+        asyncio.run(self.cb(self.make_message()))
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.answers, ["не заело, просто перечитался — спрашивай иначе"])
+
+
+class ReplyPhotoTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.storage = Storage(os.path.join(self.tmp.name, "t.db"))
+        self.answers = []
+        self.vision_images = []
+        self.vision_texts = []
+        self.downloaded = []
+
+        class CaptureAI:
+            async def vision_chat(ai_self, rules, context, text, sender, images, calm=False):
+                self.vision_images.append(images)
+                self.vision_texts.append(text)
+                return "[ок] вижу мем"
+
+            async def chat_reply(ai_self, rules, context, text, sender, images=(), background="", calm=False):
+                self.vision_texts.append(text)
+                return "[ок] текст"
+
+        class Bot:
+            async def download(bot_self, file_id, destination):
+                self.downloaded.append(file_id)
+                destination.write(b"img-bytes")
+
+        cfg = Config(
+            tg_token="x", group_id=GROUP, ai_api_key="", ai_base_url="", ai_model="",
+            digest_hour=18, tz_offset_hours=3, home_thread_id=2,
+        )
+        router = make_router(cfg, self.storage, CaptureAI(), Bot(), BOT_ID, USERNAME)
+        self.cb = next(h.callback for h in router.message.handlers if h.callback.__name__ == "on_group_message")
+
+    def tearDown(self):
+        self.storage.close()
+        self.tmp.cleanup()
+
+    def make_message(self, text, reply_photo="ph1", own_photo=None):
+        async def answer(t, **kw):
+            self.answers.append(t)
+
+        ent = MessageEntity(type="mention", offset=0, length=len(USERNAME) + 1)
+        reply = SimpleNamespace(
+            text=None, photo=[SimpleNamespace(file_id=reply_photo)] if reply_photo else None,
+            document=None, from_user=SimpleNamespace(id=1, full_name="Вася"), message_id=9,
+        )
+        return SimpleNamespace(
+            text=f"@{USERNAME} {text}", caption=None, entities=[ent], caption_entities=None,
+            reply_to_message=reply,
+            photo=[SimpleNamespace(file_id=own_photo)] if own_photo else None,
+            document=None, audio=None, voice=None, video=None, video_note=None,
+            sticker=None, animation=None,
+            chat=SimpleNamespace(id=GROUP, type="supergroup"),
+            from_user=SimpleNamespace(id=1, is_bot=False, full_name="Вася", username="vasya"),
+            message_id=10, message_thread_id=2,
+            date=datetime.now(timezone.utc),
+            answer=answer,
+        )
+
+    def test_reply_photo_attached_and_marked(self):
+        asyncio.run(self.cb(self.make_message("приветы, че видишь?")))
+        self.assertEqual(self.downloaded, ["ph1"])
+        self.assertEqual(self.vision_images, [[b"img-bytes"]])
+        self.assertIn("[фото 1]", self.vision_texts[0])
+
+    def test_own_photo_preferred_over_reply(self):
+        asyncio.run(self.cb(self.make_message("че видишь?", own_photo="own")))
+        self.assertEqual(self.downloaded, ["own"])
+
+    def test_help_question_on_reply_photo_goes_vision(self):
+        asyncio.run(self.cb(self.make_message("какая видеокарта на фото?")))
+        self.assertEqual(self.downloaded, ["ph1"])
+        self.assertEqual(len(self.vision_images), 1)
 
 
 if __name__ == "__main__":

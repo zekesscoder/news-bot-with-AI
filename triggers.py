@@ -28,6 +28,22 @@ def load_triggers(path: str = "triggers.json"):
             triggers.append({"patterns": patterns, "replies": replies})
     return triggers
 
+#123
+def load_thread_aliases(path: str = "thread_aliases.json"):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (json.JSONDecodeError, OSError) as exc:
+        log.error("thread_aliases.json не читается: %s", exc)
+        return {}
+    aliases = {}
+    for name, alist in data.items() if isinstance(data, dict) else []:
+        if isinstance(name, str) and name.strip() and isinstance(alist, list):
+            aliases[name.strip()] = [a.strip().lower() for a in alist if isinstance(a, str) and a.strip()]
+    return aliases
+
 
 def match_trigger(triggers, text: str):
     norm = _norm(text)

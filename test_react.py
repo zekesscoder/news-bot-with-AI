@@ -1,13 +1,14 @@
 import asyncio
 import os
+import random
 import tempfile
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from config import Config
-from main import AIBudget, fact_react_pass, looks_like_fact, make_router
+from main import AIBudget, fact_react_pass, looks_like_fact, make_router, next_react_time
 from storage import Storage
 
 GROUP = -100123
@@ -135,6 +136,20 @@ class FactReactTest(unittest.TestCase):
         self.storage.save_message(GROUP, 1, 5, int(time.time()) - 4 * 3600, "Вася", FACT_TEXT)
         self.assertFalse(asyncio.run(fact_react_pass(self.bot, self.cfg, self.storage, self.ai)))
         self.assertEqual(self.ai_calls, [])
+    def test_manual_window_and_retry_after_empty_reply(self):
+        replies = ["", "реакция"]
+
+        class FlakyAI:
+            async def fact_react(self, text, sender):
+                return replies.pop(0)
+
+        for message_id in (1, 2):
+            self.storage.save_message(GROUP, message_id, 5, int(time.time()) - 10 * 3600, "Вася", FACT_TEXT)
+        posted = asyncio.run(fact_react_pass(
+            self.bot, self.cfg, self.storage, FlakyAI(), window=24 * 3600, attempts=5,
+        ))
+        self.assertTrue(posted)
+        self.assertEqual(len(self.sent), 1)
 
 
 class ReactCommandTest(unittest.TestCase):
@@ -195,6 +210,68 @@ class ReactCommandTest(unittest.TestCase):
         asyncio.run(self.cb(self.make_message(thread_id=99)))
         self.assertEqual(self.sent, [])
         self.assertEqual(self.answers, [])
+
+
+class NextReactTimeTest(unittest.TestCase):
+    def setUp(self):
+        self.tz = timezone(timedelta(hours=3))
+
+    def at(self, hour, minute=0, day=1):
+        return datetime(2026, 12, day, hour, minute, tzinfo=self.tz)
+
+    def fixed_rng(self, value):
+        class Rng:
+            def randint(self, a, b):
+                return value
+
+        return Rng()
+
+    def test_random_slot_within_current_hour(self):
+        now = self.at(9, 0)
+        target = next_react_time(now, rng=self.fixed_rng(15))
+        self.assertEqual((target.day, target.hour, target.minute), (1, 9, 15))
+        self.assertGreater(target, now)
+
+    def test_used_hour_skips_to_next_hour(self):
+        now = self.at(9, 15)
+        target = next_react_time(now, used_hour=(now.date(), 9), rng=self.fixed_rng(55))
+        self.assertEqual((target.day, target.hour, target.minute), (1, 10, 55))
+
+    def test_past_slot_of_current_hour_skips_to_next(self):
+        now = self.at(9, 30)
+        target = next_react_time(now, rng=self.fixed_rng(0))
+        self.assertEqual(target.hour, 10)
+
+    def test_before_window_starts_at_nine(self):
+        now = self.at(3, 0)
+        target = next_react_time(now, rng=self.fixed_rng(27))
+        self.assertEqual((target.day, target.hour, target.minute), (1, 9, 27))
+
+    def test_after_window_rolls_to_next_day(self):
+        now = self.at(21, 30)
+        target = next_react_time(now, rng=self.fixed_rng(15))
+        self.assertEqual((target.day, target.hour, target.minute), (2, 9, 15))
+
+    def test_last_hour_used_rolls_to_next_day(self):
+        now = self.at(20, 59)
+        target = next_react_time(now, used_hour=(now.date(), 20), rng=self.fixed_rng(55))
+        self.assertEqual((target.day, target.hour), (2, 9))
+
+    def test_sequence_one_slot_per_hour(self):
+        rng = random.Random(7)
+        now = self.at(8, 0)
+        used = None
+        slots = []
+        for _ in range(14):
+            target = next_react_time(now, used, rng=rng)
+            self.assertGreater(target, now)
+            self.assertTrue(9 <= target.hour < 21)
+            slots.append((target.day, target.hour))
+            used = (target.date(), target.hour)
+            now = target
+        self.assertEqual(len(slots), len(set(slots)))
+        self.assertEqual(slots[0], (1, 9))
+        self.assertEqual(slots[-1], (2, 10))
 
 
 if __name__ == "__main__":

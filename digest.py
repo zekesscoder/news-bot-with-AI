@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from io import BytesIO
 
 from ai import LIMIT_MESSAGE
-
+#123
 MAX_TOPIC_CHARS = 24000
 MAX_SUMMARY_CHARS = 3500
 MAX_MESSAGE_CHARS = 3900

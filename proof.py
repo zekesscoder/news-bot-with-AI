@@ -12,3 +12,4 @@ def search(query: str, max_results: int = 5) -> list[dict]:
         for r in results
         if r.get("href")
     ]
+#123
